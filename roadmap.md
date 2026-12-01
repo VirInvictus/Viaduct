@@ -366,6 +366,28 @@ Surfaced by fast-forwarding `.netnewswire` to `8c02fb3ba` (post-7.0.6) and `.new
 - [ ] **Watch item, no action:** NewsFlash migrated its sidebar + tag lists from `GtkListView` back to `GtkListBox` (keeping `TreeListModel`, #731). A mature GTK4/Rust peer judged `ListView` painful for a tree sidebar; we use `ListView`. Not a directive (we port from NNW), but a flag to revisit if our sidebar `ListView` ever fights us.
 - [ ] **Lower-priority UX ideas seen upstream:** swipe-between-articles gesture (#173), category/folder-wide settings (#910), don't-restore-collapsed-sidebar (#918).
 
+## Upstream Sync Candidates (November 30, 2026)
+
+Surfaced by fast-forwarding `.netnewswire` to `43964754d` (+85 commits over `cea2aeccf`, Nov 22 – Nov 29, the `mac-7.4b1` line); `.newsflash` and `.liferea` were not reviewed (weekly-sync charter: NNW only). See `AGENTS.md` §2 for the sync note. The window is upstream's Miniflux account arc; **nothing ports; no release** from this window.
+
+### Ported from NetNewsWire
+
+- None this window. The one focus-module fix outside the arc (the status-cache eviction, `4ecb75035`) has no counterpart surface in Viaduct (no in-memory status cache; the Reader API never reports article deletions).
+
+### Deferred candidates (not yet ported)
+
+- [ ] **Miniflux account support as a second remote** (PR #5405, base `ba63d5871` merged as `b4cb422d2`, hardening through `43964754d`): *Brandon's call per §7.3 (spec-invariant: the app is local accounts plus Inoreader and no other remote).* Native self-hosted Miniflux REST `/v1` client with Basic or API-token auth; does NOT ride the Reader API protocol but does ride the shared `SyncStatus`/`SyncDatabase` queue and the `AccountDelegate` protocol, so our `sync.rs` is reused as-is. Port surface ~ our Inoreader delegate scale (upstream ~1969 Swift lines vs our `inoreader.rs` + the delegate half of `delegate.rs`): a new `miniflux.rs` caller + serde models, a second `AccountDelegate` impl, account-type plumbing in `accounts.rs`, Add-Account UI, credentials via the existing `oo7` wrapper. Notable upstream semantics worth carrying if built: incremental `changed_after` fetch with clock-skew margin; per-ID backfill where 404 means server-deleted (statuses removed per chunk; needs the `Account.deleteStatuses` flow plus `4ecb75035`'s cache eviction upstream needed and we do not, having no status cache); runtime server-version detection with pre-2.3.2 fallbacks; an overlapping-send guard; a 3-month OPML-import limit; endpoint normalization with duplicate-account detection; keychain keyed on host+port+path.
+
+### Watch / inapplicable (this window)
+
+- Status-cache eviction (`4ecb75035`): inert for us (no `StatusCache`; all status reads are SQL). Revisit only inside the Miniflux build, which introduces the deletion flow.
+- Miniflux hardening shapes we already ship: failed status send never blocks the article fetch (`314aef594` = our v2.8.3), background sends after mark-articles (`f17ea72f3`), sync-status resets (`b6b448e5c` = our v2.8.3/v3.4.0 shapes).
+- CloudKit account-status fix (`9cd7662d0`, #5468): §7.3 out of scope.
+- AppKit/UIKit cluster: unread-indicator color (`43964754d`), iOS split-view scroll retention (`142fbab69`, #5542), Mark All as Read pre-fetch (`02324883c`, #5450), sidebar/navbar polish, LinkButton, AppleScript enum, credits: platform work with no GTK counterpart.
+- `Themes/` untouched this window (verified byte-identical at the tip modulo the recorded NewsFax/Promenade newsfoot appends); Gray and Plum stay with the media-arc candidate.
+
+---
+
 ## Upstream Sync Candidates (November 23, 2026)
 
 Surfaced by fast-forwarding `.netnewswire` to `cea2aeccf` (+152 commits over `f3a0102c3`, Nov 8 – Nov 22); `.newsflash` and `.liferea` were not reviewed (weekly-sync charter: NNW only). See `AGENTS.md` §2 for the sync note. The window is the `mac-7.3` release line plus upstream's primary-media arc; three ports shipped in v4.4.4.

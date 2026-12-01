@@ -28,6 +28,63 @@ Current version: **v4.4.4**; the version-by-version prose in this file stops at 
 
 A full clone of NetNewsWire lives at `.netnewswire/` in this repo. **It is already there: do not re-clone, re-download, or `git submodule add` it.** Treat it as read-only reference material.
 
+> **Note on Latest Upstream Sync (November 30, 2026):**
+> The `.netnewswire` reference folder has been fast-forwarded to
+> `43964754d` (+85 commits over the prior `cea2aeccf` sync; Nov 22 –
+> Nov 29, the `mac-7.4b1` line). The bulk is upstream's **Miniflux
+> account arc** (PR #5405 by Dave Marquard, base `ba63d5871` merged as
+> `b4cb422d2` plus a month of hardening): a native self-hosted Miniflux
+> account type with its own REST `/v1` caller (`MinifluxAPICaller`,
+> Basic or API-token auth) and a full `MinifluxAccountDelegate`,
+> incremental `changed_after` sync where read/starred statuses ride
+> along with the entries, per-ID missing-article backfill where a 404
+> means server-deleted (statuses removed per chunk), runtime
+> server-version detection with pre-2.3.2 fallbacks, an
+> overlapping-send guard, a 3-month OPML-import limit, endpoint
+> normalization with duplicate-account detection, and Mac/iOS settings
+> UI. It does not ride the Reader API protocol (no Google-Reader tag
+> machinery) but does ride the shared `SyncStatus`/`SyncDatabase` queue
+> and the `AccountDelegate` protocol. `RSParser`, `RSCore`,
+> `RSDatabase`, `RSWeb`, `FeedFinder`, and `SyncDatabase` were
+> untouched; `Themes/` and `Shared/Article Rendering` had zero commits
+> (all eight bundled copies re-verified byte-identical at the tip,
+> NewsFax and Promenade carrying only our recorded newsfoot appends).
+> **Nothing ports; no release.**
+> *   **Skipped / inert:** the status-cache eviction (`4ecb75035`: a
+>     server-deleted article's status row left SQLite but lived on in
+>     ArticlesDatabase's in-memory `StatusCache`) has no counterpart
+>     here: our status reads are all SQL through the writer/read pool,
+>     and Inoreader's Reader API never affirmatively reports article
+>     deletions, so neither the cache nor the `Account.deleteStatuses`
+>     call site (introduced by `ba63d5871` for the Miniflux 404
+>     backfill) exists in our tree. The Miniflux hardening lessons are
+>     shapes we already ship from the v2.8.3/v3.4.0 ports: a failed
+>     status send never blocks the article fetch (`314aef594`), sends
+>     after mark-articles run in the background (`f17ea72f3`), sync
+>     statuses reset at cycle end (`b6b448e5c`). The
+>     duplicate-endpoint/keychain-keying cluster (`05c8f3130`,
+>     `9b7f582ac`, `a44a2c4a6`, `027a01e2f`) only matters for
+>     multi-instance endpoint-keyed account types and rides the
+>     Miniflux candidate. The CloudKit account-status fix (`9cd7662d0`,
+>     #5468) is out of scope per §7.3; the unread-indicator color fix
+>     (`43964754d`), the split-view scroll-position fix (`142fbab69`,
+>     #5542), the Mark All as Read pre-fetch fix (`02324883c`, #5450),
+>     and the sidebar/navbar/LinkButton polish commits are AppKit/UIKit
+>     work; the rest is strings, appcasts, and release notes for the
+>     7.4b1 line.
+> *   **Roadmap candidate (recorded in `roadmap.md`, Brandon's call per
+>     §7.3):** Miniflux account support as a second remote. Native
+>     caller + delegate + models upstream (~1969 Swift lines,
+>     comparable to our Inoreader surface in `network/inoreader.rs` +
+>     `database/delegate.rs`), riding our existing `sync.rs` SyncStatus
+>     queue and `oo7` credentials wrapper; needs Add-Account UI and
+>     account-type plumbing. A spec-invariant change (the app is local
+>     accounts plus Inoreader and no other remote per §7.3), so it is
+>     recorded for a decision, not ported.
+>
+> **Companion clones:** `.newsflash` and `.liferea` were not reviewed
+> (weekly-sync charter: NNW only).
+
 > **Note on Latest Upstream Sync (November 23, 2026):**
 > The `.netnewswire` reference folder has been fast-forwarded to `cea2aeccf`
 > (+152 commits over the prior `f3a0102c3` sync; Nov 8 – Nov 22, the
