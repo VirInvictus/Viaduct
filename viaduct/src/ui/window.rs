@@ -614,6 +614,11 @@ impl ViaductWindow {
         let account_for_sidebar = self.account();
         let window_weak_for_sidebar = self.downgrade();
         sidebar_selection.connect_selection_changed(move |sel, _pos, _n| {
+            if let Some(window) = window_weak_for_sidebar.upgrade()
+                && window.imp().sidebar_view.get().is_restoring_selection()
+            {
+                return;
+            }
             let Some(item) = selected_sidebar_item(sel) else {
                 return;
             };
@@ -2168,6 +2173,9 @@ impl ViaductWindow {
                         .sidebar_view
                         .get()
                         .apply_custom_smart_feeds(feeds);
+                    // The rebuilt rows start with no badges; without this
+                    // every count stayed blank until the next refresh.
+                    window.refresh_unread_counts();
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(?e, "list_smart_feeds failed");

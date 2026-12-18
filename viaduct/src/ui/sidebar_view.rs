@@ -120,6 +120,10 @@ mod imp {
         /// Single-flight state for unread-count rounds. GTK-main-thread
         /// only, like every other field here; see [`UnreadCountFlight`].
         pub(crate) unread_counts_flight: RefCell<UnreadCountFlight>,
+        /// Set while a tree rebuild puts the selection back on the row it
+        /// was on, so the window's selection handler doesn't refetch the
+        /// timeline for a row that didn't change.
+        pub(crate) restoring_selection: std::cell::Cell<bool>,
         /// The status bar's unread-total callback (the window registers
         /// one; invoked at the end of every successful count round).
         pub(crate) unread_total_listener: RefCell<Option<UnreadTotalListener>>,
@@ -464,12 +468,62 @@ impl SidebarView {
         if let Some(delegate) = self.imp().delegate.get() {
             delegate.borrow().set_opml_file(opml);
         }
+        self.rebuild_keeping_selection();
+    }
+
+    /// True while a rebuild is restoring the selection; the window's
+    /// selection handler ignores the changes it causes.
+    pub fn is_restoring_selection(&self) -> bool {
+        self.imp().restoring_selection.get()
+    }
+
+    /// Rebuild the root rows and put the selection back on the same feed,
+    /// folder or smart feed. Replacing the rows left the selection on row
+    /// 0, the Smart Feeds header, so renaming or moving a feed (or adding a
+    /// Smart Feed, or the custom Smart Feeds loading at launch) highlighted
+    /// the header while the timeline still showed the feed. When the row is
+    /// gone (the feed was deleted) the first feed is selected instead.
+    fn rebuild_keeping_selection(&self) {
+        let previous = crate::ui::sidebar::selected_sidebar_item(&self.selection())
+            .map(|item| sidebar_item_key(&item));
+        // The controller rebuild already changes the rows (and so the
+        // selection), so the flag covers it as well as the root refresh.
+        self.imp().restoring_selection.set(true);
         if let Some(controller) = self.imp().controller.get() {
             controller.rebuild();
         }
         if let Some(data_source) = self.imp().data_source.get() {
             data_source.refresh_root();
         }
+        let restored = previous
+            .as_deref()
+            .is_some_and(|key| self.select_by_key(key));
+        self.imp().restoring_selection.set(false);
+        if previous.is_some() && !restored {
+            self.select_first_feed();
+        }
+    }
+
+    /// Select the row whose item has `key` (see `sidebar_item_key`).
+    fn select_by_key(&self, key: &str) -> bool {
+        let selection = self.selection();
+        let Some(model) = selection.model() else {
+            return false;
+        };
+        for i in 0..model.n_items() {
+            let matches = model
+                .item(i)
+                .and_downcast::<gtk::TreeListRow>()
+                .and_then(|row| row.item().and_downcast::<TreeNode>())
+                .and_then(|node| node.represented_object())
+                .and_then(|obj| obj.downcast_ref::<SidebarItem>().cloned())
+                .is_some_and(|item| sidebar_item_key(&item) == key);
+            if matches {
+                selection.set_selected(i);
+                return true;
+            }
+        }
+        false
     }
 
     /// v2.7.0 — replace the user-defined Smart Feed list and rebuild
@@ -480,12 +534,7 @@ impl SidebarView {
         if let Some(delegate) = self.imp().delegate.get() {
             delegate.borrow().set_custom_smart_feeds(feeds);
         }
-        if let Some(controller) = self.imp().controller.get() {
-            controller.rebuild();
-        }
-        if let Some(data_source) = self.imp().data_source.get() {
-            data_source.refresh_root();
-        }
+        self.rebuild_keeping_selection();
     }
 
     /// Walk the tree and set leaf-level unread counts. **v2.0.0-pre5**:
@@ -766,6 +815,20 @@ fn pick_sidebar_item_at(listview: &gtk::Widget, x: f64, y: f64) -> Option<Sideba
         walker = w.parent();
     }
     None
+}
+
+/// Stable identity of a sidebar row across tree rebuilds: a feed by URL
+/// (a rename or move changes everything else), a folder by name, a smart
+/// feed by name or id.
+fn sidebar_item_key(item: &SidebarItem) -> String {
+    match item {
+        SidebarItem::SmartFeedGroup => "group:smart".to_string(),
+        SidebarItem::CustomSmartFeedsGroup => "group:custom".to_string(),
+        SidebarItem::SmartFeed(name) => format!("smart:{name}"),
+        SidebarItem::CustomSmartFeed(sf) => format!("custom:{}", sf.id),
+        SidebarItem::Folder(folder) => format!("folder:{}", folder.name),
+        SidebarItem::Feed(feed) => format!("feed:{}", feed.url),
+    }
 }
 
 #[cfg(test)]
