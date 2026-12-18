@@ -440,6 +440,15 @@ pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS statuses_date_arrived_idx
             ON statuses (date_arrived, article_id);
 
+        -- Every feed and folder view, every per-feed refresh and the
+        -- unread-count round filter articles by feed_id, and without an
+        -- index each one scanned the whole table (about 17 ms per feed at
+        -- 100,000 articles, so ~17 s of database time for a 1,000-feed
+        -- refresh). Analog of upstream's
+        -- `articles_feedID_datePublished_articleID`.
+        CREATE INDEX IF NOT EXISTS articles_feed_id_idx
+            ON articles (feed_id, date_published, article_id);
+
         CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
             article_id UNINDEXED,
             title,
@@ -1771,6 +1780,24 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open in-memory");
         setup_schema(&conn).expect("schema");
         conn
+    }
+
+    /// Feed views filter by feed_id; the planner must use the index rather
+    /// than scan the whole table.
+    #[test]
+    fn feed_queries_use_the_feed_id_index() {
+        let conn = in_memory();
+        let plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT * FROM articles WHERE feed_id = 'f'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("articles_feed_id_idx")),
+            "{plan:?}"
+        );
     }
 
     /// `local_midnight_utc_seconds()` must agree with a manual
