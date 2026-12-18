@@ -162,6 +162,7 @@ fn articles_op_label(op: &crate::database::articles::ArticlesDbOp) -> &'static s
         FetchMissingArticleIds(..) => "FetchMissingArticleIds",
         FetchToday(..) => "FetchToday",
         FetchSmartFeed(..) => "FetchSmartFeed",
+        CountSmartFeedUnread(..) => "CountSmartFeedUnread",
         Search(..) => "Search",
         SearchWithSnippets(..) => "SearchWithSnippets",
         FetchStatusesByIds(..) => "FetchStatusesByIds",

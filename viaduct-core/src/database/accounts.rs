@@ -540,6 +540,18 @@ impl Account {
             .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
     }
 
+    /// Unread articles matching a user-defined Smart Feed, for its badge.
+    pub async fn smart_feed_unread_count(
+        &self,
+        rules: crate::smart_feeds::SmartFeedRules,
+    ) -> Result<i64> {
+        let (tx, rx) = oneshot::channel();
+        self.dispatch_read(ArticlesDbOp::CountSmartFeedUnread(rules, tx))
+            .await?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
     /// v2.7.0 — list all user-defined Smart Feeds. Reads
     /// `$XDG_DATA_HOME/viaduct/smart-feeds.json` on the tokio
     /// blocking pool. Missing file → empty list.

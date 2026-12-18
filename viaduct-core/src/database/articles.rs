@@ -262,6 +262,11 @@ pub enum ArticlesDbOp {
         SortOrder,
         oneshot::Sender<Result<Vec<Article>>>,
     ),
+    /// Unread articles matching a user-defined Smart Feed, for its badge.
+    CountSmartFeedUnread(
+        crate::smart_feeds::SmartFeedRules,
+        oneshot::Sender<Result<i64>>,
+    ),
     UpdateFeed {
         feed_id: String,
         items: Vec<ParsedItem>,
@@ -617,6 +622,10 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
         }
         ArticlesDbOp::FetchToday(sort, limit, tx) => {
             let res = fetch_today(conn, sort, limit);
+            let _ = tx.send(res);
+        }
+        ArticlesDbOp::CountSmartFeedUnread(rules, tx) => {
+            let res = count_smart_feed_unread(conn, &rules);
             let _ = tx.send(res);
         }
         ArticlesDbOp::FetchSmartFeed(rules, sort, tx) => {
@@ -1357,6 +1366,22 @@ fn fetch_smart_feed(
         articles.push(row?);
     }
     Ok(articles)
+}
+
+/// Unread articles matching `rules` (a missing status row counts as unread).
+fn count_smart_feed_unread(
+    conn: &mut Connection,
+    rules: &crate::smart_feeds::SmartFeedRules,
+) -> Result<i64> {
+    let (where_clause, params) = crate::smart_feeds::build_where(rules);
+    let sql = format!(
+        "SELECT COUNT(*) FROM articles a \
+         LEFT JOIN statuses s ON a.article_id = s.article_id \
+         WHERE ({where_clause}) AND COALESCE(s.read, 0) = 0"
+    );
+    let bind_params: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    Ok(conn.query_row(&sql, rusqlite::params_from_iter(bind_params), |r| r.get(0))?)
 }
 
 fn search(conn: &mut Connection, query: &str) -> Result<Vec<Article>> {
@@ -3415,5 +3440,35 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM statuses", [], |r| r.get(0))
             .unwrap();
         assert_eq!(statuses, 0);
+    }
+
+    /// A custom Smart Feed's badge counts its unread matches.
+    #[test]
+    fn count_smart_feed_unread_counts_only_unread_matches() {
+        use crate::smart_feeds::{Condition, SmartFeedRules};
+        let mut conn = in_memory();
+        batch_insert(
+            &mut conn,
+            vec![
+                fts_article("1", "a", "a"),
+                fts_article("2", "b", "b"),
+                fts_article("3", "c", "c"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES
+             ('1', 0, 1, 0), ('2', 1, 1, 0), ('3', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let starred = SmartFeedRules {
+            conditions: vec![Condition::Starred { starred: true }],
+        };
+        assert_eq!(count_smart_feed_unread(&mut conn, &starred).unwrap(), 1);
+        assert_eq!(
+            count_smart_feed_unread(&mut conn, &SmartFeedRules::default()).unwrap(),
+            2
+        );
     }
 }

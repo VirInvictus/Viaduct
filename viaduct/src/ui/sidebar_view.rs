@@ -584,6 +584,35 @@ impl SidebarView {
             } else {
                 None
             };
+            // Custom Smart Feeds count their own rules; their rows used to
+            // be skipped, so they never showed a badge.
+            let mut custom_counts: Vec<(TreeNode, i64)> = Vec::new();
+            if per_feed.is_some() {
+                let custom_nodes: Vec<(TreeNode, crate::smart_feeds::SmartFeedRules)> = controller
+                    .root_node
+                    .child_nodes()
+                    .into_iter()
+                    .flat_map(|top| top.child_nodes())
+                    .filter_map(|child| {
+                        let rep = child.represented_object()?;
+                        match rep.downcast_ref::<SidebarItem>()? {
+                            SidebarItem::CustomSmartFeed(sf) => {
+                                Some((child.clone(), sf.rules.clone()))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for (node, rules) in custom_nodes {
+                    match account.smart_feed_unread_count(rules).await {
+                        Ok(n) => custom_counts.push((node, n)),
+                        Err(e) => tracing::debug!(?e, "custom smart feed count failed"),
+                    }
+                }
+            }
+            for (node, n) in &custom_counts {
+                node.set_unread_count((*n).clamp(0, u32::MAX as i64) as u32);
+            }
 
             if let Some(per_feed) = per_feed {
                 let to_u32 = |n: i64| n.max(0).min(u32::MAX as i64) as u32;
