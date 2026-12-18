@@ -148,21 +148,11 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     // bridge that §7.4's lockdown disables. So Space pages but never
     // advances; the smart-read / scroll-up actions stay registered as the
     // landing site for that work.
-    app.set_accels_for_action("win.next-unread", &["n"]);
-    app.set_accels_for_action("win.prev-unread", &["minus"]);
-    app.set_accels_for_action("win.select-next", &["Down", "j"]);
-    app.set_accels_for_action("win.select-prev", &["Up", "k"]);
-    app.set_accels_for_action("win.toggle-read", &["r", "m"]);
-    app.set_accels_for_action("win.mark-unread-advance", &["<Shift>m"]);
-    app.set_accels_for_action("win.toggle-star", &["s"]);
+    set_bare_key_accels(app, true);
     app.set_accels_for_action("win.mark-all-read", &["<Ctrl>k"]);
-    app.set_accels_for_action("win.mark-all-read-advance", &["l"]);
-    app.set_accels_for_action("win.mark-older-read", &["o"]);
-    app.set_accels_for_action("win.open-in-browser", &["b", "Return"]);
     app.set_accels_for_action("win.open-enclosure", &["<Ctrl>Return"]);
     app.set_accels_for_action("win.copy-url", &["<Ctrl><Shift>c"]);
     app.set_accels_for_action("win.toggle-reader", &["<Ctrl><Shift>r"]);
-    app.set_accels_for_action("win.close-article", &["Escape"]);
     app.set_accels_for_action("win.print-article", &["<Ctrl>p"]);
     app.set_accels_for_action("win.add-feed", &["<Ctrl>n"]);
     app.set_accels_for_action("win.refresh", &["<Ctrl>r"]);
@@ -172,6 +162,48 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     app.set_accels_for_action("win.focus-article", &["F6"]);
     app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question"]);
+
+    // While a text field has the focus (the search field, a rename), the
+    // bare keys are typing: take their accelerators off, and put them
+    // back when the focus moves on.
+    let app = app.downgrade();
+    window.connect_notify_local(Some("focus-widget"), move |window, _| {
+        if let Some(app) = app.upgrade() {
+            let typing = gtk::prelude::GtkWindowExt::focus(window)
+                .is_some_and(|widget| widget.is::<gtk::Text>() || widget.is::<gtk::TextView>());
+            set_bare_key_accels(&app, !typing);
+        }
+    });
+}
+
+/// The accelerators that are bare keys, with no Ctrl or Alt. GTK runs
+/// application accelerators before the focused widget sees the key, so
+/// while these are on, typing "Bondi" into the search field fires
+/// next-unread for the `n` and mark-older-read for the `o` instead of
+/// typing them (and Return opens the browser, Escape closes the article).
+const BARE_KEY_ACCELS: &[(&str, &[&str])] = &[
+    ("win.next-unread", &["n"]),
+    ("win.prev-unread", &["minus"]),
+    ("win.select-next", &["Down", "j"]),
+    ("win.select-prev", &["Up", "k"]),
+    ("win.toggle-read", &["r", "m"]),
+    ("win.mark-unread-advance", &["<Shift>m"]),
+    ("win.toggle-star", &["s"]),
+    ("win.mark-all-read-advance", &["l"]),
+    ("win.mark-older-read", &["o"]),
+    ("win.open-in-browser", &["b", "Return"]),
+    ("win.close-article", &["Escape"]),
+];
+
+/// Put the bare-key accelerators on, or take them off while typing.
+fn set_bare_key_accels(app: &gtk::Application, on: bool) {
+    let (first, _) = BARE_KEY_ACCELS[0];
+    if !app.accels_for_action(first).is_empty() == on {
+        return;
+    }
+    for (action, accels) in BARE_KEY_ACCELS {
+        app.set_accels_for_action(action, if on { accels } else { &[] });
+    }
 }
 
 fn register<F>(window: &ViaductWindow, name: &str, body: F)
@@ -320,6 +352,21 @@ fn register_stateful_show_read(window: &ViaductWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only keys without Ctrl or Alt go off while typing: the modified
+    /// shortcuts (Ctrl+F, Ctrl+R, ...) keep working from a text field.
+    #[test]
+    fn only_bare_keys_go_off_while_typing() {
+        for (action, accels) in BARE_KEY_ACCELS {
+            assert!(action.starts_with("win."));
+            for accel in *accels {
+                assert!(
+                    !accel.contains("<Ctrl>") && !accel.contains("<Alt>"),
+                    "{action}: {accel}"
+                );
+            }
+        }
+    }
 
     /// The show-read action takes boolean changes, as its toggles and
     /// menu check item send them.
