@@ -115,6 +115,10 @@ pub(crate) mod imp {
         /// the article that was already showing, so the selection handler
         /// neither re-renders it nor runs auto-mark-read again.
         pub restoring_selection: std::cell::Cell<bool>,
+        /// Set when Next Unread moved the sidebar on to another feed: once
+        /// that feed's timeline and statuses load, its first unread
+        /// article is selected.
+        pub pending_first_unread: std::cell::Cell<bool>,
         /// Phase 20c: once the user presses F9, they own the sidebar's
         /// visibility and width-driven auto-collapse stops touching it.
         pub sidebar_manual_override: std::cell::Cell<bool>,
@@ -712,7 +716,16 @@ impl ViaductWindow {
                         let populate_ms = populate_at.elapsed().as_millis();
 
                         let status_at = std::time::Instant::now();
-                        timeline.refresh_statuses(account.clone());
+                        if window.imp().pending_first_unread.replace(false) {
+                            let weak = window.downgrade();
+                            timeline.refresh_statuses_then(account.clone(), move || {
+                                if let Some(window) = weak.upgrade() {
+                                    window.select_first_unread_after_load();
+                                }
+                            });
+                        } else {
+                            timeline.refresh_statuses(account.clone());
+                        }
                         let status_ms = status_at.elapsed().as_millis();
 
                         let total_ms = click_at.elapsed().as_millis() as u64;
@@ -1099,15 +1112,52 @@ impl ViaductWindow {
     }
 
     /// Move the timeline selection to the next (or previous) unread row.
-    /// If no unread article exists in the requested direction, the selection
-    /// doesn't move — matching NNW's behavior of no-op at the boundary.
+    /// Past the last unread row, Next goes on to the next feed in the
+    /// sidebar with unread articles and selects its first unread one, as
+    /// NNW's Next Unread does (it used to stop at the end of the feed, so
+    /// `n` and `l` stranded the reader there). Previous stays put at the
+    /// boundary, like NNW.
     fn advance_unread(&self, dir: Direction) {
+        if self.select_unread_in_timeline(dir) {
+            return;
+        }
+        let showing_search = self
+            .imp()
+            .timeline_view
+            .get()
+            .store()
+            .item(0)
+            .and_downcast::<ArticleNode>()
+            .is_some_and(|n| n.snippet().is_some());
+        if dir == Direction::Next && !showing_search {
+            self.imp().pending_first_unread.set(true);
+            if !self.imp().sidebar_view.get().select_next_unread_feed() {
+                self.imp().pending_first_unread.set(false);
+            }
+        }
+    }
+
+    /// Select the first unread row of a timeline that was just loaded for
+    /// Next Unread. Never moves on to another feed, so stale badge counts
+    /// can't send it round the sidebar.
+    fn select_first_unread_after_load(&self) {
+        self.imp()
+            .timeline_view
+            .get()
+            .selection()
+            .set_selected(gtk::INVALID_LIST_POSITION);
+        self.select_unread_in_timeline(Direction::Next);
+    }
+
+    /// The timeline half of `advance_unread`: returns false when no unread
+    /// row exists in that direction.
+    fn select_unread_in_timeline(&self, dir: Direction) -> bool {
         let imp = self.imp();
         let store = imp.timeline_view.get().store();
         let selection = imp.timeline_view.get().selection();
         let n = store.n_items();
         if n == 0 {
-            return;
+            return false;
         }
         let current = selection.selected();
         let start_ix: i64 = match (dir, current) {
@@ -1144,10 +1194,11 @@ impl ViaductWindow {
                 // captured on the WebView too, so j/k/n/Down/Up still work
                 // from there.
                 self.act_focus_article();
-                return;
+                return true;
             }
             i += step;
         }
+        false
     }
     pub(crate) fn act_toggle_read(&self) {
         let Some((node, article)) = self.selected_article() else {
@@ -2670,7 +2721,7 @@ fn current_show_read() -> bool {
         .unwrap_or(true)
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Direction {
     Next,
     Prev,

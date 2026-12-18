@@ -504,6 +504,45 @@ impl SidebarView {
         }
     }
 
+    /// Select the next feed row after the current selection that has unread
+    /// articles, wrapping round to the top (NNW's next-unread walk over the
+    /// sidebar). Returns false when no other feed has any.
+    pub fn select_next_unread_feed(&self) -> bool {
+        let selection = self.selection();
+        let Some(model) = selection.model() else {
+            return false;
+        };
+        let n = model.n_items();
+        if n == 0 {
+            return false;
+        }
+        let current = selection.selected();
+        let start = if current == gtk::INVALID_LIST_POSITION {
+            0
+        } else {
+            current + 1
+        };
+        for offset in 0..n {
+            let i = (start + offset) % n;
+            if i == current {
+                continue;
+            }
+            let unread_feed = model
+                .item(i)
+                .and_downcast::<gtk::TreeListRow>()
+                .and_then(|row| row.item().and_downcast::<TreeNode>())
+                .filter(|node| node.unread_count() > 0)
+                .and_then(|node| node.represented_object())
+                .and_then(|obj| obj.downcast_ref::<SidebarItem>().cloned())
+                .is_some_and(|item| matches!(item, SidebarItem::Feed(_)));
+            if unread_feed {
+                selection.set_selected(i);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Select the row whose item has `key` (see `sidebar_item_key`).
     fn select_by_key(&self, key: &str) -> bool {
         let selection = self.selection();

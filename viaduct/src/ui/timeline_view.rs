@@ -332,6 +332,12 @@ impl TimelineView {
     /// Bulk-fetch read/starred status for every node currently in the
     /// store and copy it onto the nodes. Called after every repopulate.
     pub fn refresh_statuses(&self, account: Arc<Account>) {
+        self.refresh_statuses_then(account, || {});
+    }
+
+    /// `refresh_statuses`, then `done` once the statuses are on the rows
+    /// (also when there was nothing to fetch or the fetch failed).
+    pub fn refresh_statuses_then(&self, account: Arc<Account>, done: impl FnOnce() + 'static) {
         let store = self.store();
         let mut ids: Vec<String> = Vec::with_capacity(store.n_items() as usize);
         let mut nodes: Vec<ArticleNode> = Vec::with_capacity(ids.capacity());
@@ -347,6 +353,7 @@ impl TimelineView {
             nodes.push(node.clone());
         }
         if ids.is_empty() {
+            done();
             return;
         }
         glib::spawn_future_local(async move {
@@ -364,6 +371,7 @@ impl TimelineView {
                 }
                 Err(e) => tracing::debug!(?e, "bulk status fetch failed"),
             }
+            done();
         });
     }
 
