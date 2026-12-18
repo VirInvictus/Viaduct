@@ -354,6 +354,40 @@ fn parsed_to_article(p: &ParsedItem, feed_id: &str) -> Article {
     }
 }
 
+/// Insert-or-update for one article row, shared by every article write.
+///
+/// This must stay an `ON CONFLICT ... DO UPDATE` upsert and never become
+/// `INSERT OR REPLACE`. REPLACE resolves the conflict by deleting the old
+/// row without firing `articles_ad` (SQLite skips delete triggers for
+/// REPLACE unless `recursive_triggers` is on), so the external-content
+/// `search` index kept an entry for a rowid that no longer existed and
+/// every later FTS5 query failed with "database disk image is malformed".
+/// The upsert keeps the rowid and fires `articles_au`, which swaps the
+/// index entry in place.
+const ARTICLE_UPSERT_SQL: &str = "INSERT INTO articles (
+        article_id, feed_id, title, content_html, content_text,
+        url, external_url, summary, image_url, date_published, date_modified,
+        authors, attachments
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(article_id) DO UPDATE SET
+        feed_id = excluded.feed_id,
+        title = excluded.title,
+        content_html = excluded.content_html,
+        content_text = excluded.content_text,
+        url = excluded.url,
+        external_url = excluded.external_url,
+        summary = excluded.summary,
+        image_url = excluded.image_url,
+        date_published = excluded.date_published,
+        date_modified = excluded.date_modified,
+        authors = excluded.authors,
+        attachments = excluded.attachments";
+
+/// `db_info` key recording that the search index was rebuilt after the
+/// `INSERT OR REPLACE` corruption fix. Databases written before it may hold
+/// index entries for rows that no longer exist.
+const SEARCH_REBUILT_KEY: &str = "search-index-rebuilt-v1";
+
 pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -492,6 +526,14 @@ pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
         && !e.to_string().contains("duplicate column")
     {
         return Err(e.into());
+    }
+
+    // One-time repair of search indexes damaged by the old `INSERT OR
+    // REPLACE` writes (see `ARTICLE_UPSERT_SQL`). `rebuild` regenerates the
+    // external-content index from `articles`, dropping stale entries.
+    if db_info_get(conn, SEARCH_REBUILT_KEY)?.is_none() {
+        conn.execute("INSERT INTO search(search) VALUES ('rebuild')", [])?;
+        db_info_set(conn, SEARCH_REBUILT_KEY, "1")?;
     }
     Ok(())
 }
@@ -645,13 +687,7 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
 fn batch_insert(conn: &mut Connection, articles: Vec<Article>) -> Result<()> {
     let tx = conn.transaction()?;
     {
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
 
         let mut author_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO authors (name, url, avatar_url, email) VALUES (?, ?, ?, ?)",
@@ -727,13 +763,7 @@ fn upsert_synced_articles(
         let mut exists_stmt =
             tx.prepare_cached("SELECT 1 FROM articles WHERE article_id = ?1 LIMIT 1")?;
 
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
 
         let mut status_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO statuses (article_id, read, starred, date_arrived)
@@ -1567,13 +1597,7 @@ fn update_feed(
         let stale_cutoff = Utc::now() - Duration::days(STALE_INTERVAL_DAYS);
         let now = Utc::now();
 
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
         let mut status_stmt = tx.prepare_cached(
             "INSERT INTO statuses (article_id, read, starred, date_arrived)
              VALUES (?, ?, 0, ?)
@@ -3252,5 +3276,90 @@ mod tests {
                 Some("\n\n alpha body".to_string())
             ]
         );
+    }
+
+    fn fts_article(id: &str, title: &str, body: &str) -> Article {
+        Article {
+            article_id: id.to_string(),
+            feed_id: "feed".to_string(),
+            title: Some(title.to_string()),
+            content_html: Some(format!("<p>{body}</p>")),
+            content_text: Some(body.to_string()),
+            url: None,
+            external_url: None,
+            summary: None,
+            image_url: None,
+            date_published: None,
+            date_modified: None,
+            authors: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn fts_integrity_ok(conn: &Connection) -> bool {
+        conn.execute(
+            "INSERT INTO search(search, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .is_ok()
+    }
+
+    /// Rewriting a stored article (same id, new text) used to go through
+    /// `INSERT OR REPLACE`, which left a stale entry in the external-content
+    /// search index; every search afterwards failed with "database disk
+    /// image is malformed". All three write paths must keep the index valid.
+    #[test]
+    fn rewriting_an_article_keeps_search_working() {
+        let mut conn = in_memory();
+        batch_insert(
+            &mut conn,
+            vec![fts_article("a1", "Original", "first zebra")],
+        )
+        .unwrap();
+        batch_insert(
+            &mut conn,
+            vec![fts_article("a1", "Changed", "second giraffe")],
+        )
+        .unwrap();
+        upsert_synced_articles(
+            &mut conn,
+            vec![fts_article("a1", "Synced", "third okapi")],
+            false,
+        )
+        .unwrap();
+        assert!(fts_integrity_ok(&conn), "search index must stay consistent");
+        let hits = search(&mut conn, "okapi").expect("search must not fail");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title.as_deref(), Some("Synced"));
+        assert!(search(&mut conn, "zebra").unwrap().is_empty());
+        assert!(search(&mut conn, "giraffe").unwrap().is_empty());
+        assert_eq!(
+            search_with_snippets(&mut conn, "okapi", None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A database damaged by the old REPLACE writes is repaired once when the
+    /// schema is set up.
+    #[test]
+    fn setup_schema_rebuilds_a_damaged_search_index() {
+        let mut conn = in_memory();
+        batch_insert(&mut conn, vec![fts_article("a1", "Old", "old words")]).unwrap();
+        // Reproduce the old write path and forget the repair stamp.
+        conn.execute(
+            "INSERT OR REPLACE INTO articles (article_id, feed_id, title, content_text)
+             VALUES ('a1', 'feed', 'New', 'fresh words')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM db_info WHERE key = ?1", [SEARCH_REBUILT_KEY])
+            .unwrap();
+        assert!(!fts_integrity_ok(&conn), "precondition: index is damaged");
+        setup_schema(&conn).unwrap();
+        assert!(fts_integrity_ok(&conn));
+        assert_eq!(search(&mut conn, "fresh").unwrap().len(), 1);
+        assert!(search(&mut conn, "old").unwrap().is_empty());
     }
 }
