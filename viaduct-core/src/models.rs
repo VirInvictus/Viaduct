@@ -76,6 +76,11 @@ pub struct Feed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Folder {
     pub name: String,
+    /// Server-assigned folder/category identifier (e.g., Miniflux category ID
+    /// string). `None` for local and Inoreader folders. Persisted in internal
+    /// `local.opml` as `nnw_externalID` so server-side category renames match
+    /// by ID across restarts.
+    pub external_id: Option<String>,
     pub feeds: Vec<Feed>,
 }
 

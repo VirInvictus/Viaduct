@@ -501,10 +501,12 @@ mod tests {
             folders: vec![
                 Folder {
                     name: "Zeta".to_string(),
+                    external_id: None,
                     feeds: vec![feed("f1", "https://example.com/feed.xml")],
                 },
                 Folder {
                     name: "alpha".to_string(),
+                    external_id: None,
                     feeds: vec![
                         feed("f2", "https://example.org/atom.xml"),
                         feed("f3", "https://example.com/feed.xml"),

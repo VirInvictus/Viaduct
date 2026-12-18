@@ -631,7 +631,18 @@ async fn run_refresh_with_tally(
     progress: Option<RefreshProgress>,
     activity_log: Option<Arc<crate::network::activity::ActivityLog>>,
 ) -> RefreshTally {
-    let feeds_attempted = paired.len();
+    // A Miniflux account's feeds are fetched by the server itself; the
+    // delegate's sync is the entire content path. The per-feed HTTP
+    // refresher must not also fetch them: the refresher keys articles
+    // by RSS-guid while the sync keys them by Miniflux entry id, so the
+    // same article would land in the database twice under two ids with
+    // its status split between them. The cycle becomes sync-only.
+    let (paired, feeds_attempted): (Vec<_>, usize) = if account.is_miniflux_account() {
+        (Vec::new(), 0)
+    } else {
+        let n = paired.len();
+        (paired, n)
+    };
     // v2.6.10: publish the total to the GTK side BEFORE running so the
     // poll loop can switch from indeterminate-pulse to fraction mode.
     if let Some(p) = progress.as_ref() {
@@ -744,7 +755,12 @@ async fn sync_and_compare_opml(account: &Arc<Account>) -> (bool, Option<String>)
     if account.is_local_account() {
         return (false, None);
     }
-    if !crate::network::inoreader::inoreader_app_credentials_configured() {
+    // The AppId/AppKey gate is Inoreader-specific: a Miniflux account
+    // authenticates with its own credentials and must not be told to
+    // register an Inoreader app.
+    if !account.is_miniflux_account()
+        && !crate::network::inoreader::inoreader_app_credentials_configured()
+    {
         let path = crate::paths::inoreader_app_config_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "~/.config/viaduct/inoreader.json".to_string());
@@ -879,6 +895,7 @@ mod tests {
         let tree = |folder_feeds: Vec<Feed>, standalone: Vec<Feed>| OpmlFile {
             folders: vec![Folder {
                 name: "Tech".to_string(),
+                external_id: None,
                 feeds: folder_feeds,
             }],
             standalone_feeds: standalone,
@@ -909,6 +926,7 @@ mod tests {
         let base = tree(
             vec![Folder {
                 name: "Tech".to_string(),
+                external_id: None,
                 feeds: vec![test_feed("f1", Some("One"), None)],
             }],
             vec![test_feed("f2", None, None)],
@@ -919,6 +937,7 @@ mod tests {
         let same = tree(
             vec![Folder {
                 name: "Tech".to_string(),
+                external_id: None,
                 feeds: vec![test_feed("f1", Some("One"), None)],
             }],
             vec![test_feed("f2", None, None)],
@@ -931,6 +950,7 @@ mod tests {
         let renamed = tree(
             vec![Folder {
                 name: "Tech".to_string(),
+                external_id: None,
                 feeds: vec![test_feed("f1", None, Some("One Renamed"))],
             }],
             vec![test_feed("f2", None, None)],
@@ -951,6 +971,7 @@ mod tests {
         let added = tree(
             vec![Folder {
                 name: "Tech".to_string(),
+                external_id: None,
                 feeds: vec![test_feed("f1", Some("One"), None)],
             }],
             vec![test_feed("f2", None, None), test_feed("f3", None, None)],

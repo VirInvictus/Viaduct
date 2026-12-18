@@ -173,6 +173,20 @@ impl SortOrder {
 
 pub enum ArticlesDbOp {
     BatchInsert(Vec<Article>, oneshot::Sender<Result<()>>),
+    /// Remote-sync article upsert (NNW `updateAsync(feedIDsAndItems:defaultRead:)`).
+    /// Upserts each article and its authors, inserts a default status row
+    /// (`INSERT OR IGNORE`) with `read = default_read` so subsequent status
+    /// sync can apply the server's true state, and returns per-feed counts of
+    /// articles that were newly inserted (not already in `articles`).
+    UpsertSyncedArticles {
+        articles: Vec<Article>,
+        default_read: bool,
+        reply: oneshot::Sender<Result<HashMap<String, usize>>>,
+    },
+    /// Delete status rows by `article_id` (NNW `Account.deleteStatuses`,
+    /// introduced for Miniflux 404 missing-article backfill so server-deleted
+    /// entries stop being re-requested forever). Empty input is a no-op.
+    DeleteStatuses(Vec<String>, oneshot::Sender<Result<usize>>),
     UpsertStatuses(Vec<ArticleStatus>, oneshot::Sender<Result<()>>),
     FetchByFeed(
         String,
@@ -488,6 +502,18 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
             let res = batch_insert(conn, articles);
             let _ = tx.send(res);
         }
+        ArticlesDbOp::UpsertSyncedArticles {
+            articles,
+            default_read,
+            reply,
+        } => {
+            let res = upsert_synced_articles(conn, articles, default_read);
+            let _ = reply.send(res);
+        }
+        ArticlesDbOp::DeleteStatuses(ids, tx) => {
+            let res = delete_statuses(conn, &ids);
+            let _ = tx.send(res);
+        }
         ArticlesDbOp::UpsertStatuses(statuses, tx) => {
             let res = upsert_statuses(conn, statuses);
             let _ = tx.send(res);
@@ -682,6 +708,119 @@ fn batch_insert(conn: &mut Connection, articles: Vec<Article>) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+fn upsert_synced_articles(
+    conn: &mut Connection,
+    articles: Vec<Article>,
+    default_read: bool,
+) -> Result<HashMap<String, usize>> {
+    if articles.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let now = Utc::now().timestamp();
+    let default_read_int: i64 = if default_read { 1 } else { 0 };
+    let mut per_feed_new: HashMap<String, usize> = HashMap::new();
+
+    let tx = conn.transaction()?;
+    {
+        let mut exists_stmt =
+            tx.prepare_cached("SELECT 1 FROM articles WHERE article_id = ?1 LIMIT 1")?;
+
+        let mut article_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO articles (
+                article_id, feed_id, title, content_html, content_text,
+                url, external_url, summary, image_url, date_published, date_modified,
+                authors, attachments
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+
+        let mut status_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO statuses (article_id, read, starred, date_arrived)
+             VALUES (?1, ?2, 0, ?3)",
+        )?;
+
+        let mut author_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO authors (name, url, avatar_url, email) VALUES (?, ?, ?, ?)",
+        )?;
+
+        let mut author_id_stmt = tx.prepare_cached(
+            "SELECT author_id FROM authors WHERE COALESCE(name, '') = COALESCE(?, '') 
+             AND COALESCE(url, '') = COALESCE(?, '') 
+             AND COALESCE(email, '') = COALESCE(?, '')",
+        )?;
+
+        let mut lookup_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO authorsLookup (article_id, author_id) VALUES (?, ?)",
+        )?;
+
+        for article in articles {
+            let existed: bool = exists_stmt
+                .query_row(params![&article.article_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !existed {
+                *per_feed_new.entry(article.feed_id.clone()).or_insert(0) += 1;
+            }
+
+            let authors_json = serde_json::to_string(&article.authors)
+                .map_err(|e| DatabaseError::Migration(e.to_string()))?;
+            let attachments_json = serde_json::to_string(&article.attachments)
+                .map_err(|e| DatabaseError::Migration(e.to_string()))?;
+
+            article_stmt.execute(params![
+                article.article_id,
+                article.feed_id,
+                article.title,
+                article.content_html,
+                article.content_text,
+                article.url,
+                article.external_url,
+                article.summary,
+                article.image_url,
+                article.date_published.map(|d| d.timestamp()),
+                article.date_modified.map(|d| d.timestamp()),
+                authors_json,
+                attachments_json,
+            ])?;
+
+            status_stmt.execute(params![article.article_id, default_read_int, now])?;
+
+            for author in &article.authors {
+                author_stmt.execute(params![
+                    author.name,
+                    author.url,
+                    author.avatar_url,
+                    author.email,
+                ])?;
+
+                let author_id: i64 = author_id_stmt
+                    .query_row(params![author.name, author.url, author.email,], |row| {
+                        row.get(0)
+                    })?;
+
+                lookup_stmt.execute(params![article.article_id, author_id])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(per_feed_new)
+}
+
+fn delete_statuses(conn: &mut Connection, ids: &[String]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    const CHUNK: usize = 500;
+    let tx = conn.transaction()?;
+    let mut removed = 0;
+    for chunk in ids.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("DELETE FROM statuses WHERE article_id IN ({placeholders})");
+        removed += tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
+    }
+    tx.commit()?;
+    Ok(removed)
 }
 
 fn upsert_statuses(conn: &mut Connection, statuses: Vec<ArticleStatus>) -> Result<()> {
@@ -998,8 +1137,11 @@ fn fetch_status_ids(conn: &mut Connection, where_clause: &str) -> Result<HashSet
 }
 
 /// Set a boolean status `column` (`"read"` / `"starred"` — fixed internal
-/// literals, no injection surface) on every id, chunked under SQLite's
-/// parameter limit.
+/// literals, no injection surface) on every id, creating missing status rows
+/// on conflict so remote status reconciliation surfaces missing articles for
+/// backfill (matching NNW `StatusesTable.mark`). When creating a brand-new row
+/// for `starred`, `read` defaults to `1` so an older starred-and-read entry
+/// does not flash as unread before its body is downloaded.
 fn update_statuses_column(
     conn: &mut Connection,
     ids: &[String],
@@ -1009,25 +1151,33 @@ fn update_statuses_column(
     if ids.is_empty() {
         return Ok(());
     }
-    const CHUNK: usize = 500;
-    for chunk in ids.chunks(CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!(
-            "UPDATE statuses SET {} = ? WHERE article_id IN ({})",
-            column, placeholders
-        );
-        let mut params = vec![rusqlite::types::Value::from(if value {
-            1i64
-        } else {
-            0i64
-        })];
-        params.extend(
-            chunk
-                .iter()
-                .map(|s| rusqlite::types::Value::from(s.clone())),
-        );
-        conn.execute(&sql, rusqlite::params_from_iter(params))?;
+    let now = Utc::now().timestamp();
+    let val_int: i64 = if value { 1 } else { 0 };
+    let (sql, read_default, starred_default) = match column {
+        "read" => (
+            "INSERT INTO statuses (article_id, read, starred, date_arrived)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(article_id) DO UPDATE SET read = excluded.read",
+            val_int,
+            0i64,
+        ),
+        "starred" => (
+            "INSERT INTO statuses (article_id, read, starred, date_arrived)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(article_id) DO UPDATE SET starred = excluded.starred",
+            1i64,
+            val_int,
+        ),
+        _ => return Ok(()),
+    };
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(sql)?;
+        for id in ids {
+            stmt.execute(params![id, read_default, starred_default, now])?;
+        }
     }
+    tx.commit()?;
     Ok(())
 }
 

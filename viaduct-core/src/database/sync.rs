@@ -21,6 +21,17 @@ pub enum SyncDbOp {
     /// (articleID, key) pairs. Key-scoped (NNW `e5171cbb0`): landing an
     /// article's read batch must not delete its queued starred row.
     DeleteSelectedForProcessing(Vec<(String, String)>, oneshot::Sender<Result<()>>),
+    /// Key-scoped rollback of a failed batch (NNW `resetSelectedForProcessing`):
+    /// clears `selected = 0` only for the given `(articleID, key)` pairs so
+    /// another key's in-flight selection is untouched.
+    ResetSelectedForProcessing(Vec<(String, String)>, oneshot::Sender<Result<()>>),
+    /// Read pending `articleID`s for a given key (`"read"` or `"starred"`)
+    /// without mutating `selected`. Port of NNW
+    /// `selectPendingReadStatusArticleIDs` / `selectPendingStarredStatusArticleIDs`.
+    SelectPendingIdsByKey(
+        String,
+        oneshot::Sender<Result<std::collections::HashSet<String>>>,
+    ),
     ResetAllSelectedForProcessing(oneshot::Sender<Result<()>>),
     /// v2.6.5: wipe every row in `syncStatus`. The table is only
     /// touched by remote-sync delegates (Inoreader); when the local
@@ -110,6 +121,36 @@ pub fn handle_op(conn: &mut Connection, op: SyncDbOp) {
                 }
                 tx.commit()?;
                 Ok(())
+            })()
+            .map_err(Into::into);
+            let _ = reply.send(res);
+        }
+        SyncDbOp::ResetSelectedForProcessing(pairs, reply) => {
+            let res = (|| -> rusqlite::Result<()> {
+                let tx = conn.transaction()?;
+                {
+                    let mut stmt = tx.prepare(
+                        "UPDATE syncStatus SET selected = 0 WHERE articleID = ? AND key = ?",
+                    )?;
+                    for (id, key) in &pairs {
+                        stmt.execute(rusqlite::params![id, key])?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })()
+            .map_err(Into::into);
+            let _ = reply.send(res);
+        }
+        SyncDbOp::SelectPendingIdsByKey(key, reply) => {
+            let res = (|| -> rusqlite::Result<std::collections::HashSet<String>> {
+                let mut stmt = conn.prepare("SELECT articleID FROM syncStatus WHERE key = ?")?;
+                let rows = stmt.query_map(rusqlite::params![key], |row| row.get::<_, String>(0))?;
+                let mut ids = std::collections::HashSet::new();
+                for row in rows {
+                    ids.insert(row?);
+                }
+                Ok(ids)
             })()
             .map_err(Into::into);
             let _ = reply.send(res);

@@ -155,6 +155,14 @@ pub trait AccountDelegate: Send + Sync {
         false
     }
 
+    /// True when this delegate is the Miniflux one. Its feeds are
+    /// fetched server-side, so the per-feed HTTP refresher must skip
+    /// them entirely (`Account::is_miniflux_account` gates the
+    /// refresher; see that method for the identity-collision reason).
+    fn is_miniflux(&self) -> bool {
+        false
+    }
+
     // --- Server halves of the sidebar CRUD ops. The Account performs
     // the local OPML mutation only after the server half succeeds, so
     // the server-authoritative reconcile can never drop or resurrect a
@@ -208,6 +216,21 @@ pub trait AccountDelegate: Send + Sync {
         _dest_folder: Option<&str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move { Ok(()) })
+    }
+
+    /// Create a folder server-side. Returns the server-assigned
+    /// external id to stamp on the local `Folder` (the Miniflux
+    /// category id), or `None` from a delegate with no server folder
+    /// concept (local, Inoreader: its folders are tags created as a
+    /// side effect of tagging). The Account only mutates the OPML
+    /// after this returns.
+    fn server_create_folder(
+        &self,
+        _account: Arc<Account>,
+        _name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + '_>>
+    {
+        Box::pin(async move { Ok(None) })
     }
 }
 
@@ -766,6 +789,880 @@ impl AccountDelegate for InoreaderAccountDelegate {
             }
             Ok(feeds)
         })
+    }
+}
+
+// --- Miniflux delegate ---
+//
+// Port of NNW `MinifluxAccountDelegate.swift` (PR #5405, base
+// `ba63d5871`, hardening through `7eb61fc88`), sized to our
+// single-account `AccountDelegate` shape. Identity contract: Miniflux
+// article ids ARE the entry ids (`article.article_id =
+// entry_id.to_string()`, feed ids likewise), matching upstream's
+// `syncServiceID` contract — every status send, the missing-article
+// backfill, and the server-deletion flow parse them back as integers.
+// Articles are fetched server-side (changed_after windows); the
+// per-feed HTTP refresher never runs for a Miniflux account
+// (`Account::is_miniflux_account`).
+
+const MINIFLUX_ENDPOINT_KEY: &str = "miniflux-endpoint";
+const MINIFLUX_DETECTED_VERSION_KEY: &str = "miniflux-detected-version";
+/// `changed_after` is compared against the server's clock, so back it
+/// up to cover a device clock that runs ahead (upstream
+/// `changedAfterClockSkewMargin`).
+const CHANGED_AFTER_CLOCK_SKEW_MARGIN_SECS: i64 = 5 * 60;
+/// How far back to fetch articles when there's no changed_after date,
+/// as on the first sync or right after an OPML import (upstream
+/// `articleHistoryMonths`).
+const ARTICLE_HISTORY_MONTHS: i64 = 3;
+/// Missing articles are fetched one request per entry, so each refresh
+/// fetches at most this many (upstream `missingArticlesFetchLimit`).
+const MISSING_ARTICLES_FETCH_LIMIT: usize = 250;
+/// Fetched entries are saved, and deleted statuses removed, after each
+/// chunk of this many (upstream `missingArticlesChunkSize`).
+const MISSING_ARTICLES_CHUNK_SIZE: usize = 50;
+
+pub struct MinifluxAccountDelegate {
+    caller: crate::network::miniflux::MinifluxAPICaller,
+    rate_limiter: SyncRateLimiter,
+    /// Overlapping sends would select the same rows, and the starred
+    /// fallback toggles, so two sends would undo each other (upstream
+    /// `isSendingArticleStatus`).
+    sending_lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for MinifluxAccountDelegate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MinifluxAccountDelegate {
+    pub fn new() -> Self {
+        Self {
+            caller: crate::network::miniflux::MinifluxAPICaller::new(),
+            rate_limiter: SyncRateLimiter::new(),
+            sending_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The account endpoint from `db_info`. The Add-Account dialog
+    /// stores it after validation; a delegate without one cannot sync.
+    async fn endpoint(&self, account: &Account) -> Result<url::Url> {
+        let raw = account
+            .db_info_get(MINIFLUX_ENDPOINT_KEY)
+            .await?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ViaductError::Network(NetworkError::Auth(
+                    "no Miniflux endpoint stored; add the account again".to_string(),
+                ))
+            })?;
+        crate::network::miniflux::normalized_endpoint_url(&raw).ok_or_else(|| {
+            ViaductError::Network(NetworkError::Auth(format!(
+                "stored Miniflux endpoint does not parse: {raw}"
+            )))
+        })
+    }
+
+    /// API-token credentials first, then Basic (upstream
+    /// `retrieveCredentials(type: .minifluxAPIToken) ?? .minifluxBasic`).
+    async fn credentials(&self) -> Result<crate::network::miniflux::MinifluxCredentials> {
+        use crate::network::miniflux::MinifluxCredentials;
+        let no_creds = || {
+            ViaductError::Network(NetworkError::Auth(
+                "no Miniflux credentials in the keyring".to_string(),
+            ))
+        };
+        if let Some(creds) = fetch_credentials("miniflux").await? {
+            let token = creds.password.ok_or_else(|| {
+                ViaductError::Network(NetworkError::Auth(
+                    "stored Miniflux API-token credentials carry no token".to_string(),
+                ))
+            })?;
+            return Ok(MinifluxCredentials::ApiToken {
+                username: creds.username,
+                token,
+            });
+        }
+        if let Some(creds) = fetch_credentials("miniflux-basic").await? {
+            let password = creds.password.ok_or_else(|| {
+                ViaductError::Network(NetworkError::Auth(
+                    "stored Miniflux Basic credentials carry no password".to_string(),
+                ))
+            })?;
+            return Ok(MinifluxCredentials::Basic {
+                username: creds.username,
+                password,
+            });
+        }
+        Err(no_creds())
+    }
+
+    /// False until a detected server version (2.3.2+) says otherwise:
+    /// the fallback paths work on every supported server, the ids
+    /// endpoint and batch starred updates only on new ones (upstream
+    /// `supportsEntryIDsEndpoint` reads the same "unknown means false").
+    async fn supports_entry_ids(&self, account: &Account) -> bool {
+        account
+            .db_info_get(MINIFLUX_DETECTED_VERSION_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| crate::network::miniflux::MinifluxVersion::parse(&v))
+            .map(|v| v.at_least(&crate::network::miniflux::entry_ids_minimum_version()))
+            .unwrap_or(false)
+    }
+
+    /// Maps fetched entries onto `Article` rows. Identity:
+    /// `article_id = entry_id`, `feed_id = feed_id` (both integers as
+    /// strings — see the module contract comment).
+    fn entries_to_articles(
+        entries: &[crate::network::miniflux::MinifluxEntry],
+    ) -> Vec<crate::models::Article> {
+        use crate::network::miniflux::MinifluxEntry;
+        entries
+            .iter()
+            .map(|entry: &MinifluxEntry| crate::models::Article {
+                article_id: entry.entry_id.to_string(),
+                feed_id: entry.feed_id.to_string(),
+                title: entry.title.clone(),
+                content_html: entry.content_html.clone(),
+                content_text: None,
+                url: entry.url.clone(),
+                external_url: None,
+                summary: None,
+                image_url: entry.image_url().map(str::to_string),
+                date_published: entry.parsed_date_published(),
+                date_modified: None,
+                authors: entry
+                    .author
+                    .clone()
+                    .map(|name| {
+                        vec![crate::models::Author {
+                            name: Some(name),
+                            url: None,
+                            avatar_url: None,
+                            email: None,
+                        }]
+                    })
+                    .unwrap_or_default(),
+                attachments: entry
+                    .enclosures
+                    .as_ref()
+                    .map(|encs| {
+                        encs.iter()
+                            .filter_map(|e| {
+                                e.url.clone().map(|url| crate::models::Attachment {
+                                    url,
+                                    mime_type: e.mime_type.clone(),
+                                    title: None,
+                                    size_in_bytes: e.size.filter(|s| *s > 0),
+                                    duration_in_seconds: None,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Saves the entries and applies their server statuses, minus
+    /// pending local changes, which win (upstream `processEntries` +
+    /// `applyEntryStatuses`). Returns the number of statuses changed.
+    async fn process_entries(
+        &self,
+        account: &Account,
+        entries: &[crate::network::miniflux::MinifluxEntry],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let articles = Self::entries_to_articles(entries);
+        account.upsert_synced_articles(articles, true).await?;
+        self.apply_entry_statuses(account, entries).await
+    }
+
+    /// Applies statuses from the entries fetch, except pending local
+    /// changes (upstream `applyEntryStatuses`). Returns the number of
+    /// statuses changed.
+    async fn apply_entry_statuses(
+        &self,
+        account: &Account,
+        entries: &[crate::network::miniflux::MinifluxEntry],
+    ) -> Result<usize> {
+        let pending_read = account.select_pending_sync_ids_by_key("read").await?;
+        let pending_starred = account.select_pending_sync_ids_by_key("starred").await?;
+
+        let mut unread_ids = Vec::new();
+        let mut read_ids = Vec::new();
+        let mut starred_ids = Vec::new();
+        let mut unstarred_ids = Vec::new();
+        for entry in entries {
+            let article_id = entry.entry_id.to_string();
+            match entry.status {
+                Some(status)
+                    if status != crate::network::miniflux::MinifluxEntryStatus::Removed
+                        && !pending_read.contains(&article_id) =>
+                {
+                    if status == crate::network::miniflux::MinifluxEntryStatus::Read {
+                        read_ids.push(article_id.clone());
+                    } else {
+                        unread_ids.push(article_id.clone());
+                    }
+                }
+                _ => {}
+            }
+            match entry.starred {
+                Some(starred) if !pending_starred.contains(&article_id) => {
+                    if starred {
+                        starred_ids.push(article_id.clone());
+                    } else {
+                        unstarred_ids.push(article_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut changed = 0;
+        let quadrants = [(unread_ids, false), (read_ids, true)];
+        for (ids, read) in quadrants {
+            if ids.is_empty() {
+                continue;
+            }
+            changed += ids.len();
+            account.update_statuses_read(ids, read).await?;
+        }
+        let star_quadrants = [(starred_ids, true), (unstarred_ids, false)];
+        for (ids, starred) in star_quadrants {
+            if ids.is_empty() {
+                continue;
+            }
+            changed += ids.len();
+            account.update_statuses_starred(ids, starred).await?;
+        }
+        Ok(changed)
+    }
+
+    /// Sends queued local status changes upstream, one chunk per
+    /// (key, flag) quadrant, deleting landed rows key-scoped and
+    /// resetting failed chunks key-scoped (upstream
+    /// `sendArticleStatusReturningCount` + `sendEntryStatuses`).
+    /// Returns the count successfully sent.
+    async fn send_article_status_inner(&self, account: &Account) -> Result<usize> {
+        // Overlapping sends would select the same rows, and the starred
+        // fallback toggles, so two sends would undo each other.
+        let _guard = self.sending_lock.lock().await;
+
+        let sync_statuses = account.select_sync_statuses_for_processing(None).await?;
+        if sync_statuses.is_empty() {
+            return Ok(0);
+        }
+        let endpoint = self.endpoint(account).await?;
+        let credentials = self.credentials().await?;
+        let supports_batch_starred = self.supports_entry_ids(account).await;
+
+        let quadrants: [(&str, bool); 4] = [
+            ("read", true),
+            ("read", false),
+            ("starred", true),
+            ("starred", false),
+        ];
+        let mut sent_count = 0usize;
+        let mut saved_error: Option<ViaductError> = None;
+
+        for (key, flag) in quadrants {
+            let entry_ids: Vec<i64> = sync_statuses
+                .iter()
+                .filter(|s| s.key == key && s.flag == flag)
+                .filter_map(|s| s.article_id.parse::<i64>().ok())
+                .collect();
+            for chunk in entry_ids.chunks(crate::network::miniflux::STATUS_CHUNK_SIZE) {
+                let result = if key == "read" {
+                    self.caller
+                        .update_entries_read(&endpoint, &credentials, chunk, flag)
+                        .await
+                } else {
+                    self.caller
+                        .update_entries_starred(
+                            &endpoint,
+                            &credentials,
+                            chunk,
+                            flag,
+                            supports_batch_starred,
+                        )
+                        .await
+                };
+                match result {
+                    Ok(()) => {
+                        let pairs: Vec<(String, String)> = chunk
+                            .iter()
+                            .map(|id| (id.to_string(), key.to_string()))
+                            .collect();
+                        if let Err(e) = account
+                            .delete_sync_statuses_selected_for_processing(pairs)
+                            .await
+                        {
+                            tracing::warn!(
+                                ?e,
+                                key,
+                                "landed status rows could not be cleared; a later cycle re-arms them"
+                            );
+                        }
+                        sent_count += chunk.len();
+                    }
+                    Err(e) => {
+                        saved_error = Some(e);
+                        let pairs: Vec<(String, String)> = chunk
+                            .iter()
+                            .map(|id| (id.to_string(), key.to_string()))
+                            .collect();
+                        if let Err(reset_err) = account
+                            .reset_sync_statuses_selected_for_processing(pairs)
+                            .await
+                        {
+                            tracing::warn!(
+                                ?reset_err,
+                                key,
+                                "failed status chunk could not be un-selected; reset-all at cycle end re-arms it"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        match saved_error {
+            Some(e) => Err(e),
+            None => Ok(sent_count),
+        }
+    }
+
+    /// Page-by-page changed_after (or initial-history) article fetch
+    /// (upstream `refreshArticles` + `refreshArticlePages`). Returns
+    /// the number of statuses changed. The fetch-start stamp commits
+    /// only after every page succeeded, so a failed cycle re-fetches
+    /// the whole window rather than skipping content it never stored
+    /// (the v3.4.0 conditional-GET ordering rule, article-shaped).
+    async fn refresh_articles(&self, account: &Account) -> Result<usize> {
+        let endpoint = self.endpoint(account).await?;
+        let credentials = self.credentials().await?;
+
+        let fetch_start = chrono::Utc::now().timestamp();
+        let last_fetch = account
+            .db_info_get("miniflux-last-article-fetch")
+            .await?
+            .and_then(|v| v.parse::<i64>().ok());
+        let changed_after = last_fetch.map(|ts| ts - CHANGED_AFTER_CLOCK_SKEW_MARGIN_SECS);
+        let published_after = if changed_after.is_none() {
+            Some(fetch_start - ARTICLE_HISTORY_MONTHS * 30 * 24 * 60 * 60)
+        } else {
+            None
+        };
+
+        let mut offset = 0usize;
+        let mut changed = 0usize;
+        loop {
+            let response = self
+                .caller
+                .retrieve_entries_page(
+                    &endpoint,
+                    &credentials,
+                    offset,
+                    changed_after,
+                    published_after,
+                )
+                .await?;
+            changed += self.process_entries(account, &response.entries).await?;
+            offset += response.entries.len();
+            if response.entries.is_empty() || response.total <= 0 || offset as i64 >= response.total
+            {
+                break;
+            }
+        }
+
+        account
+            .db_info_set("miniflux-last-article-fetch", &fetch_start.to_string())
+            .await?;
+        Ok(changed)
+    }
+
+    /// The initial-sync reconcile: full unread and starred ID sets
+    /// applied both ways-in-one (upstream `reconcileAllArticleStatuses`
+    /// + `syncArticleState`).
+    ///
+    /// The published_after window misses older unread and starred
+    /// entries, so on the first sync this runs before the
+    /// missing-article backfill downloads them.
+    async fn reconcile_all_article_statuses(&self, account: &Account) -> Result<()> {
+        let endpoint = self.endpoint(account).await?;
+        let credentials = self.credentials().await?;
+        let supports_entry_ids = self.supports_entry_ids(account).await;
+
+        let pending_read = account.select_pending_sync_ids_by_key("read").await?;
+        let pending_starred = account.select_pending_sync_ids_by_key("starred").await?;
+
+        let remote_unread = self
+            .caller
+            .retrieve_unread_entry_ids(&endpoint, &credentials, supports_entry_ids)
+            .await?;
+        let remote_starred = self
+            .caller
+            .retrieve_starred_entry_ids(&endpoint, &credentials, supports_entry_ids)
+            .await?;
+        // Reset selections so a later failure can re-process them (our
+        // Inoreader step does the same at this point in the cycle).
+        account
+            .reset_all_sync_statuses_selected_for_processing()
+            .await?;
+
+        let local_unread = account.fetch_unread_article_ids().await?;
+        let local_starred = account.fetch_starred_article_ids().await?;
+
+        // Upstream `syncArticleState`: the updatable set is the server
+        // set minus pending local changes; on = server-minus-local,
+        // off = local-minus-server.
+        let updatable_unread: std::collections::HashSet<String> = remote_unread
+            .iter()
+            .map(|id| id.to_string())
+            .filter(|id| !pending_read.contains(id))
+            .collect();
+        let mark_unread: Vec<String> = updatable_unread
+            .iter()
+            .filter(|id| !local_unread.contains(*id))
+            .cloned()
+            .collect();
+        let mark_read: Vec<String> = local_unread
+            .iter()
+            .filter(|id| !updatable_unread.contains(*id) && !pending_read.contains(*id))
+            .cloned()
+            .collect();
+
+        let updatable_starred: std::collections::HashSet<String> = remote_starred
+            .iter()
+            .map(|id| id.to_string())
+            .filter(|id| !pending_starred.contains(id))
+            .collect();
+        let mark_star: Vec<String> = updatable_starred
+            .iter()
+            .filter(|id| !local_starred.contains(*id))
+            .cloned()
+            .collect();
+        let mark_unstar: Vec<String> = local_starred
+            .iter()
+            .filter(|id| !updatable_starred.contains(*id) && !pending_starred.contains(*id))
+            .cloned()
+            .collect();
+
+        if !mark_read.is_empty() {
+            account.update_statuses_read(mark_read, true).await?;
+        }
+        if !mark_unread.is_empty() {
+            account.update_statuses_read(mark_unread, false).await?;
+        }
+        if !mark_star.is_empty() {
+            account.update_statuses_starred(mark_star, true).await?;
+        }
+        if !mark_unstar.is_empty() {
+            account.update_statuses_starred(mark_unstar, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Fetches bodies for statuses whose article row is missing,
+    /// newest first, capped per refresh. A 404 means the entry is gone
+    /// server-side: its statuses are deleted so it stops being
+    /// re-requested forever (upstream `refreshMissingArticles` +
+    /// `retrieveMissingEntries` + `Account.deleteStatuses`).
+    async fn refresh_missing_articles(&self, account: &Account) -> Result<()> {
+        let endpoint = self.endpoint(account).await?;
+        let credentials = self.credentials().await?;
+
+        let missing_ids = account.fetch_missing_article_ids().await?;
+        let mut entry_ids: Vec<i64> = missing_ids
+            .iter()
+            .filter_map(|id| id.parse::<i64>().ok())
+            .collect();
+        entry_ids.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
+        entry_ids.truncate(MISSING_ARTICLES_FETCH_LIMIT);
+
+        for chunk in entry_ids.chunks(MISSING_ARTICLES_CHUNK_SIZE) {
+            let mut fetched = Vec::new();
+            let mut server_deleted = Vec::new();
+            for entry_id in chunk {
+                match self
+                    .caller
+                    .retrieve_entry(&endpoint, &credentials, *entry_id)
+                    .await
+                {
+                    Ok(Some(entry)) => fetched.push(entry),
+                    Ok(None) => server_deleted.push(entry_id.to_string()),
+                    // An HTTP error is about this entry, so skip it
+                    // without failing the refresh. Anything else, such
+                    // as no connection, fails the whole backfill.
+                    Err(ViaductError::Network(NetworkError::HttpStatus { .. })) => continue,
+                    Err(ViaductError::Miniflux(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !fetched.is_empty() {
+                self.process_entries(account, &fetched).await?;
+            }
+            if !server_deleted.is_empty() {
+                tracing::info!(
+                    count = server_deleted.len(),
+                    "miniflux: deleting statuses for entries removed on the server"
+                );
+                account.delete_statuses(server_deleted).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The sync body (upstream `refreshAll` → `refreshAccount` +
+    /// `refreshArticlesAndStatuses`). A failed status send must not
+    /// block fetching new articles: sends run try?.
+    async fn refresh_all_inner(&self, account: &Arc<Account>) -> Result<()> {
+        let endpoint = self.endpoint(account).await?;
+        let credentials = self.credentials().await?;
+
+        // Detect the server version every cycle so an upgrade is
+        // noticed; on failure the previous detection stays authoritative.
+        if let Some(version) = self
+            .caller
+            .detect_server_version(&endpoint, &credentials)
+            .await
+        {
+            account
+                .db_info_set(MINIFLUX_DETECTED_VERSION_KEY, &version.to_string())
+                .await?;
+        }
+
+        // 1. Reconcile categories + feeds into the OPML tree.
+        let categories = self
+            .caller
+            .retrieve_categories(&endpoint, &credentials)
+            .await?;
+        let feeds = self.caller.retrieve_feeds(&endpoint, &credentials).await?;
+        let existing_opml = account.load_opml().await?;
+        let synced =
+            crate::database::opml::sync_miniflux_account(&existing_opml, &categories, &feeds);
+        account.save_opml(synced).await?;
+
+        let is_initial_sync = account
+            .db_info_get("miniflux-last-article-fetch")
+            .await?
+            .is_none();
+
+        // 2. Send article status (local -> remote). A failed send must
+        // not block the article fetch.
+        // <https://discourse.netnewswire.com/t/no-feed-updates/336>
+        if let Err(e) = self.send_article_status_inner(account).await {
+            tracing::warn!(
+                ?e,
+                "miniflux: status send failed; the article fetch continues"
+            );
+        }
+
+        // 3. Fetch changed articles (statuses ride along).
+        self.refresh_articles(account).await?;
+
+        // 4. Initial sync: reconcile the full unread/starred sets
+        // first so the missing-article backfill downloads the older
+        // entries those sets reference.
+        if is_initial_sync {
+            self.reconcile_all_article_statuses(account).await?;
+        }
+
+        // 5. Missing-article backfill.
+        self.refresh_missing_articles(account).await?;
+        Ok(())
+    }
+}
+
+impl AccountDelegate for MinifluxAccountDelegate {
+    fn refresh_all(
+        &self,
+        account: Arc<Account>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            if self.rate_limiter.should_skip().await {
+                tracing::info!("miniflux: skipping sync; rate-limit pause still in force");
+                return Ok(());
+            }
+            // A 429 anywhere in the cycle pauses syncing instead of
+            // failing the refresh, mirroring the Inoreader delegate.
+            match self.refresh_all_inner(&account).await {
+                Err(e) => match SyncRateLimiter::retry_after_of(&e) {
+                    Some(retry_after_secs) => {
+                        self.rate_limiter.note_rate_limited(retry_after_secs).await;
+                        Ok(())
+                    }
+                    None => {
+                        let server_response = match &e {
+                            ViaductError::Network(n) => n
+                                .server_response()
+                                .map(|body| format!(" -- server response: {body}")),
+                            _ => None,
+                        };
+                        crate::network::activity::ActivityLog::push_sync(format!(
+                            "Sync failed: {e}{}",
+                            server_response.unwrap_or_default()
+                        ));
+                        Err(e)
+                    }
+                },
+                Ok(()) => Ok(()),
+            }
+        })
+    }
+
+    /// Statuses ride the changed_after entries fetch, so the status
+    /// half is the same sync (upstream `refreshArticleStatus`).
+    fn sync_article_status(
+        &self,
+        account: Arc<Account>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        self.refresh_all(account)
+    }
+
+    fn import_opml(
+        &self,
+        account: Arc<Account>,
+        path: &std::path::Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<crate::models::Feed>>> + Send + '_>,
+    > {
+        let path = path.to_path_buf();
+        Box::pin(async move {
+            // Import locally first, upload best-effort (the Inoreader
+            // pattern): being offline must not lose the user's import.
+            // Known residue: Miniflux applies the upload server-side and
+            // the next reconcile adopts it; an upload that failed needs
+            // a re-run once online.
+            let feeds = account.import_opml_internal(&path).await?;
+            match (self.endpoint(&account).await, self.credentials().await) {
+                (Ok(endpoint), Ok(credentials)) => match tokio::fs::read(&path).await {
+                    Ok(bytes) => {
+                        let xml = String::from_utf8_lossy(&bytes).into_owned();
+                        if let Err(e) = self.caller.import_opml(&endpoint, &credentials, &xml).await
+                        {
+                            tracing::warn!(
+                                ?e,
+                                "miniflux: OPML upload failed; re-run the import once online"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(?e, "miniflux: could not re-read OPML for upload"),
+                },
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!(
+                        ?e,
+                        "miniflux: OPML upload skipped (no endpoint or credentials)"
+                    );
+                }
+            }
+            Ok(feeds)
+        })
+    }
+
+    fn server_add_feed(
+        &self,
+        account: Arc<Account>,
+        url: &str,
+        folder: Option<&str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + '_>>
+    {
+        let url = url.to_string();
+        let folder = folder.map(str::to_string);
+        Box::pin(async move {
+            let endpoint = self.endpoint(&account).await?;
+            let credentials = self.credentials().await?;
+            // The Add Feed dialog already discovered the feed URL; the
+            // category is the destination folder's, or the lowest-id
+            // category when the feed lands top-level (Miniflux requires
+            // a category for every feed; upstream's `categoryID(for:)`
+            // fallback). Upstream's .disallowFeedInRootFolder maps to
+            // this recorded divergence: a viaduct "top-level" Miniflux
+            // feed really lives in the lowest category server-side, and
+            // the next reconcile files it under that folder locally.
+            let category_id = match &folder {
+                Some(name) => {
+                    let opml = account.load_opml().await?;
+                    let external = opml
+                        .folders
+                        .iter()
+                        .find(|f| &f.name == name)
+                        .and_then(|f| f.external_id.clone())
+                        .and_then(|id| id.parse::<i64>().ok());
+                    match external {
+                        Some(id) => id,
+                        None => {
+                            // The folder has no server category yet
+                            // (locally created): create it now.
+                            let category = self
+                                .caller
+                                .create_category(&endpoint, &credentials, name)
+                                .await?;
+                            // Stamp the folder's external id so this
+                            // and future feeds land in the same one.
+                            let mut opml = account.load_opml().await?;
+                            if let Some(existing) =
+                                opml.folders.iter_mut().find(|f| &f.name == name)
+                            {
+                                existing.external_id = Some(category.category_id.to_string());
+                            }
+                            account.save_opml(opml).await?;
+                            category.category_id
+                        }
+                    }
+                }
+                None => {
+                    let categories = self
+                        .caller
+                        .retrieve_categories(&endpoint, &credentials)
+                        .await?;
+                    categories
+                        .iter()
+                        .map(|c| c.category_id)
+                        .min()
+                        .ok_or_else(|| {
+                            ViaductError::Miniflux(crate::network::miniflux::MinifluxError::Server(
+                                "the server reports no categories".to_string(),
+                            ))
+                        })?
+                }
+            };
+            let feed_id = self
+                .caller
+                .create_feed(&endpoint, &credentials, &url, category_id)
+                .await?;
+            Ok(Some(feed_id.to_string()))
+        })
+    }
+
+    fn server_delete_feed(
+        &self,
+        account: Arc<Account>,
+        feed_id: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        let account = account.clone();
+        let feed_id = feed_id.to_string();
+        Box::pin(async move {
+            let endpoint = self.endpoint(&account).await?;
+            let credentials = self.credentials().await?;
+            let feed_id: i64 = feed_id.parse().map_err(|_| {
+                ViaductError::Miniflux(crate::network::miniflux::MinifluxError::Server(format!(
+                    "feed id {feed_id} is not a Miniflux integer id"
+                )))
+            })?;
+            self.caller
+                .delete_feed(&endpoint, &credentials, feed_id)
+                .await
+        })
+    }
+
+    fn server_rename_feed(
+        &self,
+        account: Arc<Account>,
+        feed_id: &str,
+        new_name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        let account = account.clone();
+        let feed_id = feed_id.to_string();
+        let new_name = new_name.to_string();
+        Box::pin(async move {
+            let endpoint = self.endpoint(&account).await?;
+            let credentials = self.credentials().await?;
+            let feed_id: i64 = feed_id.parse().map_err(|_| {
+                ViaductError::Miniflux(crate::network::miniflux::MinifluxError::Server(format!(
+                    "feed id {feed_id} is not a Miniflux integer id"
+                )))
+            })?;
+            self.caller
+                .rename_feed(&endpoint, &credentials, feed_id, &new_name)
+                .await
+        })
+    }
+
+    fn server_move_feed(
+        &self,
+        account: Arc<Account>,
+        feed_id: &str,
+        _source_folder: Option<&str>,
+        dest_folder: Option<&str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        let account = account.clone();
+        let feed_id = feed_id.to_string();
+        let dest = dest_folder.map(str::to_string);
+        Box::pin(async move {
+            let endpoint = self.endpoint(&account).await?;
+            let credentials = self.credentials().await?;
+            let feed_id: i64 = feed_id.parse().map_err(|_| {
+                ViaductError::Miniflux(crate::network::miniflux::MinifluxError::Server(format!(
+                    "feed id {feed_id} is not a Miniflux integer id"
+                )))
+            })?;
+            let category_id = match &dest {
+                Some(name) => {
+                    let opml = account.load_opml().await?;
+                    opml.folders
+                        .iter()
+                        .find(|f| f.name == *name)
+                        .and_then(|f| f.external_id.clone())
+                        .and_then(|id| id.parse::<i64>().ok())
+                }
+                None => None,
+            };
+            let category_id = match category_id {
+                Some(id) => id,
+                // Top-level destination (or an un-stamped folder): the
+                // lowest category, the same fallback as add.
+                None => {
+                    let categories = self
+                        .caller
+                        .retrieve_categories(&endpoint, &credentials)
+                        .await?;
+                    categories
+                        .iter()
+                        .map(|c| c.category_id)
+                        .min()
+                        .ok_or_else(|| {
+                            ViaductError::Miniflux(crate::network::miniflux::MinifluxError::Server(
+                                "the server reports no categories".to_string(),
+                            ))
+                        })?
+                }
+            };
+            self.caller
+                .move_feed(&endpoint, &credentials, feed_id, category_id)
+                .await
+        })
+    }
+
+    fn server_create_folder(
+        &self,
+        account: Arc<Account>,
+        name: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + '_>>
+    {
+        let account = account.clone();
+        let name = name.to_string();
+        Box::pin(async move {
+            let endpoint = self.endpoint(&account).await?;
+            let credentials = self.credentials().await?;
+            let category = self
+                .caller
+                .create_category(&endpoint, &credentials, &name)
+                .await?;
+            Ok(Some(category.category_id.to_string()))
+        })
+    }
+
+    fn is_miniflux(&self) -> bool {
+        true
     }
 }
 

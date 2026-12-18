@@ -13,6 +13,7 @@ pub mod feed_discovery;
 pub mod fetcher;
 pub mod http;
 pub mod inoreader;
+pub mod miniflux;
 pub mod video_thumbs;
 
 pub use cache::{ImageCache, color_for};

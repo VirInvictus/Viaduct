@@ -38,6 +38,10 @@
         <attribute name="action">win.update-credentials</attribute>
       </item>
       <item>
+        <attribute name="label" translatable="yes">Add Miniflux Account…</attribute>
+        <attribute name="action">win.add-miniflux-account</attribute>
+      </item>
+      <item>
         <attribute name="label" translatable="yes">Activity Log…</attribute>
         <attribute name="action">win.activity-log</attribute>
       </item>

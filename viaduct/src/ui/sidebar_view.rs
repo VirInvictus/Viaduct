@@ -786,6 +786,7 @@ mod tests {
     fn folder(name: &str, feed_ids: &[&str]) -> Folder {
         Folder {
             name: name.to_string(),
+            external_id: None,
             feeds: feed_ids.iter().map(|id| feed(id)).collect(),
         }
     }

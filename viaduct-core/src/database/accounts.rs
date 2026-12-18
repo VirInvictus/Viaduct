@@ -66,7 +66,25 @@ impl Account {
         let delegate: Arc<dyn AccountDelegate> = if creds.is_some() {
             Arc::new(crate::database::delegate::InoreaderAccountDelegate::new())
         } else {
-            Arc::new(LocalAccountDelegate)
+            // Miniflux is the second backend sniff, in order: Inoreader
+            // credentials win when both are stored (single-account app;
+            // the active backend is whichever credentials were stored,
+            // and Inoreader predates Miniflux). Either credential case
+            // activates the backend: "miniflux" holds an API token,
+            // "miniflux-basic" a username/password pair.
+            let token = crate::network::credentials::fetch_credentials("miniflux").await;
+            let basic = crate::network::credentials::fetch_credentials("miniflux-basic").await;
+            for probe in [&token, &basic] {
+                if let Err(e) = probe {
+                    tracing::warn!(?e, "Secret Service unavailable for Miniflux; local account");
+                }
+            }
+            let has_miniflux_creds = matches!(&token, Ok(Some(_))) || matches!(&basic, Ok(Some(_)));
+            if has_miniflux_creds {
+                Arc::new(crate::database::delegate::MinifluxAccountDelegate::new())
+            } else {
+                Arc::new(LocalAccountDelegate)
+            }
         };
 
         Self::new_with_delegate(db_tx, read_tx, sync_tx, delegate).await
@@ -642,6 +660,7 @@ impl Account {
                 } else {
                     opml.folders.push(Folder {
                         name: folder,
+                        external_id: None,
                         feeds: vec![feed.clone()],
                     });
                     feed
@@ -776,8 +795,12 @@ impl Account {
 
     /// v2.1.0: create an empty folder. No-ops + returns false when a
     /// folder with the same name already exists. Empty `name` (after
-    /// trim) is rejected. Saves the OPML.
-    pub async fn create_folder(&self, name: String) -> Result<bool> {
+    /// trim) is rejected. Saves the OPML. The delegate's server half
+    /// runs first (a Miniflux category is created and its id stamps
+    /// the folder's `external_id`, so the reconcile matches it
+    /// forever); local and Inoreader delegates return `None` and the
+    /// folder stays local-only, exactly as before.
+    pub async fn create_folder(self: &std::sync::Arc<Self>, name: String) -> Result<bool> {
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
             return Ok(false);
@@ -786,8 +809,13 @@ impl Account {
         if opml.folders.iter().any(|f| f.name == trimmed) {
             return Ok(false);
         }
+        let external_id = self
+            .delegate
+            .server_create_folder(self.clone(), &trimmed)
+            .await?;
         opml.folders.push(Folder {
             name: trimmed,
+            external_id,
             feeds: Vec::new(),
         });
         self.save_opml(opml).await?;
@@ -867,6 +895,7 @@ impl Account {
                 } else {
                     opml.folders.push(Folder {
                         name: target,
+                        external_id: None,
                         feeds: vec![feed],
                     });
                 }
@@ -1313,6 +1342,89 @@ impl Account {
             .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
         rx.await
             .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
+    /// Remote-sync article upsert (NNW `updateAsync(feedIDsAndItems:
+    /// defaultRead:)`, the Miniflux ingest path): upserts the rows,
+    /// inserts default status rows so server status can reconcile over
+    /// them, and reports how many articles per feed were genuinely new.
+    pub async fn upsert_synced_articles(
+        &self,
+        articles: Vec<crate::models::Article>,
+        default_read: bool,
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let (tx, rx) = oneshot::channel();
+        self.db_tx
+            .send(DbOp::Articles(ArticlesDbOp::UpsertSyncedArticles {
+                articles,
+                default_read,
+                reply: tx,
+            }))
+            .await
+            .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
+    /// Server-affirmed article deletion (NNW `Account.deleteStatuses`,
+    /// Miniflux 404 backfill): drops the status rows so server-deleted
+    /// entries stop being re-requested forever. Empty input is a no-op.
+    pub async fn delete_statuses(&self, article_ids: Vec<String>) -> Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.db_tx
+            .send(DbOp::Articles(ArticlesDbOp::DeleteStatuses(
+                article_ids,
+                tx,
+            )))
+            .await
+            .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
+    /// Key-scoped rollback of a failed status batch (NNW
+    /// `resetSelectedForProcessing`): clears `selected` only for the
+    /// given `(articleID, key)` pairs, so another key's in-flight
+    /// selection is untouched.
+    pub async fn reset_sync_statuses_selected_for_processing(
+        &self,
+        pairs: Vec<(String, String)>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.sync_tx
+            .send(SyncDbOp::ResetSelectedForProcessing(pairs, tx))
+            .await
+            .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
+    /// Pending (queued, unselected) `articleID`s for one key
+    /// (`"read"` / `"starred"`), without mutating `selected`. The
+    /// remote-to-local apply path subtracts these so a local change
+    /// that hasn't sent yet can't be reverted by the server's stale
+    /// echo (NNW `selectPendingReadStatusArticleIDs` /
+    /// `selectPendingStarredStatusArticleIDs`).
+    pub async fn select_pending_sync_ids_by_key(
+        &self,
+        key: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.sync_tx
+            .send(SyncDbOp::SelectPendingIdsByKey(key.to_string(), tx))
+            .await
+            .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
+    /// True when the active delegate is the Miniflux one. Its feeds
+    /// are fetched server-side, so the per-feed HTTP refresher must
+    /// not also fetch them: that would key the same articles under two
+    /// identity schemes (the entry-id id the sync uses vs the RSS-guid
+    /// id a refresher fetch computes) and split every article in two.
+    pub fn is_miniflux_account(&self) -> bool {
+        self.delegate.is_miniflux()
     }
 }
 
