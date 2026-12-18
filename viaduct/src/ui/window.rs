@@ -111,6 +111,12 @@ pub(crate) mod imp {
         /// running, so the result is dropped instead of overwriting
         /// the timeline. NNW's `FetchRequestQueue` analog.
         pub selection_fetch_generation: std::cell::Cell<u64>,
+        /// Set while `reload_current_timeline` puts the selection back on
+        /// the article that was already showing, so the selection handler
+        /// neither re-renders it nor runs auto-mark-read again.
+        pub restoring_selection: std::cell::Cell<bool>,
+        /// Phase 20c: once the user presses F9, they own the sidebar's
+        /// visibility and width-driven auto-collapse stops touching it.
         pub sidebar_manual_override: std::cell::Cell<bool>,
         /// Per-feed notification ids handed to `send_notification`, kept so
         /// they can be withdrawn again when the user comes back to the
@@ -751,6 +757,9 @@ impl ViaductWindow {
             let Some(window) = window_weak_for_article.upgrade() else {
                 return;
             };
+            if window.imp().restoring_selection.get() {
+                return;
+            }
             let Some((node, article)) = window.selected_article() else {
                 return;
             };
@@ -2417,17 +2426,34 @@ impl ViaductWindow {
     /// articles appear without the user needing to click around the sidebar.
     /// No-op when nothing is selected. Public so `main.rs build_ui` can
     /// repopulate after re-summoning the window from background mode.
+    ///
+    /// The selected article stays selected (and stays in the list even if
+    /// Show Read is off and it has been read since), so a refresh no longer
+    /// clears the selection, strands `s`/`b`/`j` and leaves a stale article
+    /// in the pane. While search results are showing they are kept and only
+    /// their statuses are refreshed; a refresh used to swap them for the
+    /// feed's list.
     pub fn reload_current_timeline(&self) {
         let imp = self.imp();
-        let Some(model) = imp.sidebar_view.get().list_view().model() else {
+        let timeline = imp.timeline_view.get();
+        let store = timeline.store();
+        let showing_search = store
+            .item(0)
+            .and_downcast::<ArticleNode>()
+            .is_some_and(|n| n.snippet().is_some());
+        if showing_search {
+            timeline.refresh_statuses(self.account());
+            return;
+        }
+        let Some(item) = self.current_sidebar_item() else {
             return;
         };
-        let Some(sel) = model.downcast_ref::<gtk::SingleSelection>() else {
-            return;
-        };
-        let Some(item) = selected_sidebar_item(sel) else {
-            return;
-        };
+        let previous = self
+            .selected_article()
+            .map(|(_, article)| (article, timeline.selection().selected()));
+        // Dropped if the user picks another sidebar row meanwhile, like the
+        // selection handler's own fetch.
+        let generation = imp.selection_fetch_generation.get();
         let account = self.account();
         let weak_window = self.downgrade();
         glib::spawn_future_local(async move {
@@ -2435,13 +2461,36 @@ impl ViaductWindow {
             let limit = crate::database::articles::TIMELINE_FETCH_LIMIT;
             let show_read = current_show_read();
             let result = fetch_timeline_articles(&account, item, sort, show_read, limit).await;
+            let Some(window) = weak_window.upgrade() else {
+                return;
+            };
+            if window.imp().selection_fetch_generation.get() != generation {
+                return;
+            }
             match result {
-                Ok(articles) => {
-                    if let Some(window) = weak_window.upgrade() {
-                        let timeline = window.imp().timeline_view.get();
-                        timeline.populate(articles);
-                        timeline.refresh_statuses(account.clone());
+                Ok(mut articles) => {
+                    let keep_id = previous.map(|(article, index)| {
+                        let id = article.article_id.clone();
+                        if !articles.iter().any(|a| a.article_id == id) {
+                            let at = (index as usize).min(articles.len());
+                            articles.insert(at, article);
+                        }
+                        id
+                    });
+                    let timeline = window.imp().timeline_view.get();
+                    timeline.populate(articles);
+                    if let Some(id) = keep_id {
+                        window.imp().restoring_selection.set(true);
+                        window.select_timeline_article_by_id(&id);
+                        window.imp().restoring_selection.set(false);
+                        let pos = timeline.selection().selected();
+                        if pos != gtk::INVALID_LIST_POSITION {
+                            timeline
+                                .list_view()
+                                .scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+                        }
                     }
+                    timeline.refresh_statuses(account.clone());
                 }
                 Err(e) => tracing::warn!(?e, "reload_current_timeline failed"),
             }
