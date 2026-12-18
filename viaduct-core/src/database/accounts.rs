@@ -198,6 +198,46 @@ impl Account {
         self.insert_sync_statuses(intent).await
     }
 
+    /// Set the read flag on `ids` without touching their stars, and return
+    /// the ids whose status actually changed.
+    ///
+    /// The star comes from the stored status, never from a timeline row:
+    /// a row's flags are placeholders until its status fetch lands, and
+    /// writing a placeholder `starred: false` back through
+    /// `upsert_statuses` (which overwrites both columns) unstarred the
+    /// article, making it eligible for pruning.
+    pub async fn set_articles_read(&self, ids: Vec<String>, read: bool) -> Result<Vec<String>> {
+        self.set_status_flag(ids, StatusFlag::Read, read).await
+    }
+
+    /// Star twin of [`Account::set_articles_read`]: changes only the star.
+    pub async fn set_articles_starred(
+        &self,
+        ids: Vec<String>,
+        starred: bool,
+    ) -> Result<Vec<String>> {
+        self.set_status_flag(ids, StatusFlag::Starred, starred)
+            .await
+    }
+
+    async fn set_status_flag(
+        &self,
+        ids: Vec<String>,
+        flag: StatusFlag,
+        value: bool,
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current = self.fetch_statuses_by_ids(ids.clone()).await?;
+        let statuses = status_flag_rows(ids, &current, flag, value);
+        let changed: Vec<String> = statuses.iter().map(|s| s.article_id.clone()).collect();
+        if !statuses.is_empty() {
+            self.upsert_statuses(statuses).await?;
+        }
+        Ok(changed)
+    }
+
     /// v2.8.0: route an articles READ op. When the read pool is wired
     /// (production), the op goes to a read-only connection so it runs
     /// concurrently with the writer; otherwise it falls back to the single
@@ -1491,9 +1531,78 @@ fn sync_intent_rows(
     out
 }
 
+/// Which status column [`status_flag_rows`] changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusFlag {
+    Read,
+    Starred,
+}
+
+/// Status rows that set `flag` to `value` on `ids`, carrying the other flag
+/// over from `current` (a missing row reads as unread and unstarred). Ids
+/// already at `value`, and repeated ids, produce no row. Pure so the
+/// keep-the-other-flag rule is pinned by test.
+fn status_flag_rows(
+    ids: Vec<String>,
+    current: &HashMap<String, (bool, bool)>,
+    flag: StatusFlag,
+    value: bool,
+) -> Vec<ArticleStatus> {
+    let now = Utc::now();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let (read, starred) = current.get(&id).copied().unwrap_or((false, false));
+        let (new_read, new_starred) = match flag {
+            StatusFlag::Read => (value, starred),
+            StatusFlag::Starred => (read, value),
+        };
+        if (new_read, new_starred) == (read, starred) {
+            continue;
+        }
+        out.push(ArticleStatus {
+            article_id: id,
+            read: new_read,
+            starred: new_starred,
+            date_arrived: now,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marking read keeps the stored star and changing a star keeps the
+    /// stored read flag; unchanged and repeated ids write nothing.
+    #[test]
+    fn status_flag_rows_change_only_the_requested_flag() {
+        let cur = previous(&[("starred", false, true), ("read", true, false)]);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let rows = status_flag_rows(
+            ids(&["starred", "read", "new", "new"]),
+            &cur,
+            StatusFlag::Read,
+            true,
+        );
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.article_id.as_str(), r.read, r.starred))
+            .collect();
+        assert_eq!(got, vec![("starred", true, true), ("new", true, false)]);
+
+        let rows = status_flag_rows(ids(&["read"]), &cur, StatusFlag::Starred, true);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read, "starring keeps the stored read flag");
+        assert!(rows[0].starred);
+
+        assert!(status_flag_rows(ids(&["starred"]), &cur, StatusFlag::Starred, true).is_empty());
+    }
 
     fn status(id: &str, read: bool, starred: bool) -> ArticleStatus {
         ArticleStatus {

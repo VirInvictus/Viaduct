@@ -111,8 +111,6 @@ pub(crate) mod imp {
         /// running, so the result is dropped instead of overwriting
         /// the timeline. NNW's `FetchRequestQueue` analog.
         pub selection_fetch_generation: std::cell::Cell<u64>,
-        /// Phase 20c: once the user presses F9, they own the sidebar's
-        /// visibility and width-driven auto-collapse stops touching it.
         pub sidebar_manual_override: std::cell::Cell<bool>,
         /// Per-feed notification ids handed to `send_notification`, kept so
         /// they can be withdrawn again when the user comes back to the
@@ -885,14 +883,7 @@ impl ViaductWindow {
             // sidebar's unread totals can re-fetch. The DB upsert is async
             // and the sidebar refresh follows it.
             if !node.is_read() {
-                node.set_status(true, node.is_starred());
-                let status = crate::models::ArticleStatus {
-                    article_id: article.article_id.clone(),
-                    read: true,
-                    starred: node.is_starred(),
-                    date_arrived: chrono::Utc::now(),
-                };
-                window.upsert_and_refresh(vec![status], "auto-mark-read upsert failed");
+                window.set_read_ids(vec![article.article_id.clone()], true);
             }
 
             // Async-resolve the feed's readerViewAlwaysEnabled preference
@@ -1053,33 +1044,10 @@ impl ViaductWindow {
     /// advance, a standing known limitation (see act_smart_read).
     #[allow(dead_code)]
     fn mark_current_read_then_advance(&self) {
-        let imp = self.imp();
-        let selection = imp.timeline_view.get().selection();
-        if let Some(item) = selection.selected_item()
-            && let Some(node) = item.downcast_ref::<ArticleNode>()
+        if let Some((node, article)) = self.selected_article()
             && !node.is_read()
-            && let Some(article) = node.article()
         {
-            // Optimistic local update so next-unread sees the flip
-            // immediately, without waiting for the DB round-trip.
-            node.set_status(true, node.is_starred());
-            let status = crate::models::ArticleStatus {
-                article_id: article.article_id,
-                read: true,
-                starred: node.is_starred(),
-                date_arrived: chrono::Utc::now(),
-            };
-            let account = self.account();
-            let window_weak = self.downgrade();
-            glib::spawn_future_local(async move {
-                if let Err(e) = account.upsert_statuses(vec![status]).await {
-                    tracing::warn!(?e, "smart-read: upsert_statuses failed");
-                    return;
-                }
-                if let Some(window) = window_weak.upgrade() {
-                    window.refresh_unread_counts();
-                }
-            });
+            self.set_read_ids(vec![article.article_id], true);
         }
         self.advance_unread(Direction::Next);
     }
@@ -1181,20 +1149,40 @@ impl ViaductWindow {
         }
     }
     pub(crate) fn act_toggle_read(&self) {
-        self.apply_status_to_current(|node| {
-            let new_read = !node.is_read();
-            (new_read, node.is_starred())
-        });
+        let Some((node, article)) = self.selected_article() else {
+            return;
+        };
+        self.set_read_ids(vec![article.article_id], !node.is_read());
     }
 
     /// Port of NNW `markUnreadAndGoToNextUnread:` (Shift+M in our binding).
     pub(crate) fn act_mark_unread_advance(&self) {
-        self.apply_status_to_current(|node| (false, node.is_starred()));
+        if let Some((_, article)) = self.selected_article() {
+            self.set_read_ids(vec![article.article_id], false);
+        }
         self.advance_unread(Direction::Next);
     }
 
     pub(crate) fn act_toggle_star(&self) {
-        self.apply_status_to_current(|node| (node.is_read(), !node.is_starred()));
+        let Some((node, article)) = self.selected_article() else {
+            return;
+        };
+        let starred = !node.is_starred();
+        node.set_starred(starred);
+        let account = self.account();
+        let window_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            if let Err(e) = account
+                .set_articles_starred(vec![article.article_id], starred)
+                .await
+            {
+                tracing::warn!(?e, "star update failed");
+                return;
+            }
+            if let Some(window) = window_weak.upgrade() {
+                window.refresh_unread_counts();
+            }
+        });
     }
 
     pub(crate) fn act_mark_all_read(&self) {
@@ -1227,38 +1215,29 @@ impl ViaductWindow {
         Some((node.clone(), article))
     }
 
-    /// Applies a per-status change to the currently-selected article, both
-    /// locally (on the ArticleNode for immediate UI response) and in the DB.
-    fn apply_status_to_current<F>(&self, change: F)
-    where
-        F: FnOnce(&ArticleNode) -> (bool, bool),
-    {
-        let Some((node, article)) = self.selected_article() else {
+    /// Set the read flag on `ids`: flips any loaded rows at once, then
+    /// writes through `Account::set_articles_read`, which keeps each
+    /// article's stored star (a row's own star may still be the
+    /// placeholder from before its status loaded).
+    fn set_read_ids(&self, ids: Vec<String>, read: bool) {
+        if ids.is_empty() {
             return;
-        };
-        let (read, starred) = change(&node);
-        node.set_status(read, starred);
-        let status = crate::models::ArticleStatus {
-            article_id: article.article_id,
-            read,
-            starred,
-            date_arrived: chrono::Utc::now(),
-        };
-        self.upsert_and_refresh(vec![status], "status upsert failed");
-    }
-
-    /// Persist `statuses` through the single-writer DB, then refresh the
-    /// sidebar's unread counts on success. `context` labels the failure log.
-    fn upsert_and_refresh(
-        &self,
-        statuses: Vec<crate::models::ArticleStatus>,
-        context: &'static str,
-    ) {
+        }
+        let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let store = self.imp().timeline_view.get().store();
+        for i in 0..store.n_items() {
+            if let Some(node) = store.item(i).and_downcast::<ArticleNode>()
+                && let Some(article) = node.article()
+                && wanted.contains(article.article_id.as_str())
+            {
+                node.set_read(read);
+            }
+        }
         let account = self.account();
         let window_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "{context}");
+            if let Err(e) = account.set_articles_read(ids, read).await {
+                tracing::warn!(?e, "read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
@@ -1270,35 +1249,15 @@ impl ViaductWindow {
     /// Mark every not-yet-read article in `[start, end)` of the timeline store
     /// as read, in one DB batch. `end=None` means through the end of the list.
     fn mark_read_in_range(&self, start: u32, end: Option<u32>) {
-        let imp = self.imp();
-        let store = imp.timeline_view.get().store();
+        let store = self.imp().timeline_view.get().store();
         let n = store.n_items();
         let end = end.unwrap_or(n).min(n);
-        let now = chrono::Utc::now();
-        let mut statuses: Vec<crate::models::ArticleStatus> = Vec::new();
-        for i in start..end {
-            let Some(item) = store.item(i) else { continue };
-            let Some(node) = item.downcast_ref::<ArticleNode>() else {
-                continue;
-            };
-            if node.is_read() {
-                continue;
-            }
-            let Some(article) = node.article() else {
-                continue;
-            };
-            node.set_status(true, node.is_starred());
-            statuses.push(crate::models::ArticleStatus {
-                article_id: article.article_id,
-                read: true,
-                starred: node.is_starred(),
-                date_arrived: now,
-            });
-        }
-        if statuses.is_empty() {
-            return;
-        }
-        self.upsert_and_refresh(statuses, "bulk read upsert failed");
+        let ids: Vec<String> = (start..end)
+            .filter_map(|i| store.item(i).and_downcast::<ArticleNode>())
+            .filter(|node| !node.is_read())
+            .filter_map(|node| node.article().map(|a| a.article_id))
+            .collect();
+        self.set_read_ids(ids, true);
     }
     pub(crate) fn act_open_in_browser(&self) {
         let Some((_, article)) = self.selected_article() else {
@@ -1925,22 +1884,9 @@ impl ViaductWindow {
                     return;
                 }
             };
-            // Pull the current statuses so stars survive: upsert_statuses
-            // overwrites every column on conflict.
-            let ids: Vec<String> = articles.iter().map(|a| a.article_id.clone()).collect();
-            let current = match account.fetch_statuses_by_ids(ids).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(?e, "mark-feed-read: fetch_statuses_by_ids failed");
-                    return;
-                }
-            };
-            let statuses = crate::database::articles::mark_read_statuses(articles, &current);
-            if statuses.is_empty() {
-                return;
-            }
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "mark-feed-read: upsert_statuses failed");
+            let ids: Vec<String> = articles.into_iter().map(|a| a.article_id).collect();
+            if let Err(e) = account.set_articles_read(ids, true).await {
+                tracing::warn!(?e, "mark-feed-read: read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
@@ -1970,22 +1916,9 @@ impl ViaductWindow {
                     }
                 }
             }
-            // Pull the current statuses so stars survive: upsert_statuses
-            // overwrites every column on conflict.
-            let ids: Vec<String> = articles.iter().map(|a| a.article_id.clone()).collect();
-            let current = match account.fetch_statuses_by_ids(ids).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(?e, "mark-folder-read: fetch_statuses_by_ids failed");
-                    return;
-                }
-            };
-            let statuses = crate::database::articles::mark_read_statuses(articles, &current);
-            if statuses.is_empty() {
-                return;
-            }
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "mark-folder-read: upsert_statuses failed");
+            let ids: Vec<String> = articles.into_iter().map(|a| a.article_id).collect();
+            if let Err(e) = account.set_articles_read(ids, true).await {
+                tracing::warn!(?e, "mark-folder-read: read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
