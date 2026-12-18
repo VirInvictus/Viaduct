@@ -2689,7 +2689,7 @@ impl ViaductWindow {
 }
 
 /// v2.6.25 — RFC 3986 unreserved-set encoder used by share targets
-/// (Pocket / Instapaper / mailto). Reuses the encoder already vetted
+/// (Instapaper / mailto). Reuses the encoder already vetted
 /// for the `viaduct-img://` scheme.
 fn percent_encode_uri_component(input: &str) -> String {
     crate::ui::article_renderer::percent_encode(input)
