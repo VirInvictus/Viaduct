@@ -92,6 +92,19 @@ impl SyncRateLimiter {
 const SYNC_CGET_SUBSCRIPTIONS: &str = "sync-cget-subscriptions";
 const SYNC_CGET_TAGS: &str = "sync-cget-tags";
 
+/// `db_info` flag: Inoreader articles are stored under the server's
+/// canonical decimal item id (NNW's `syncServiceID` contract, the shape
+/// the Miniflux delegate already uses). They used to be stored under
+/// `article_id_for(stream, id)` hashes while the server's unread/starred
+/// lists and the status-send path speak decimal ids, so nothing ever
+/// matched: every local read or star change was dropped instead of sent,
+/// and each reconcile marked every local unread article read, removed
+/// every local star and downloaded the server's unread and starred items
+/// again. The first sync after the change drops the hashed rows (the
+/// reconcile and backfill bring the server's articles back under their
+/// real ids) and sets this flag.
+const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
+
 async fn load_conditional_get(account: &Account, key: &str) -> Result<ConditionalGetHeaders> {
     let etag = account
         .db_info_get(&format!("{key}-etag"))
@@ -332,6 +345,20 @@ impl InoreaderAccountDelegate {
     /// rate-limit catch can wrap every phase without re-nesting the
     /// steps (NNW wraps `refreshAccount` the same way).
     async fn refresh_all_inner(&self, account: &Arc<Account>, auth_token: &str) -> Result<()> {
+        // 0. One-time move to canonical ids (see `INOREADER_DECIMAL_IDS_KEY`).
+        if account
+            .db_info_get(INOREADER_DECIMAL_IDS_KEY)
+            .await?
+            .is_none()
+        {
+            let removed = account.delete_non_decimal_articles().await?;
+            tracing::info!(
+                removed,
+                "inoreader: dropped articles stored under hashed ids"
+            );
+            account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
+        }
+
         // 1. Sync Folders and Feeds. Both lists ride account-level
         // conditional GET (NNW `e69cb835a`); a 304 skips the reconcile
         // rather than reconciling against a half-present server picture.
@@ -573,9 +600,9 @@ impl InoreaderAccountDelegate {
                 for entry in entries {
                     if let Some(ref stream_id) = entry.origin.stream_id {
                         let stream_id = stream_id.clone();
-                        let unique_id = entry.unique_id();
-                        let article_id =
-                            crate::database::articles::article_id_for(&stream_id, &unique_id);
+                        // The server's decimal item id, the same id its
+                        // unread/starred lists and the status sends use.
+                        let article_id = entry.unique_id();
 
                         let date_published = entry
                             .published_timestamp

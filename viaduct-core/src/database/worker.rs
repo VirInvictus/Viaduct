@@ -146,6 +146,7 @@ fn articles_op_label(op: &crate::database::articles::ArticlesDbOp) -> &'static s
         BatchInsert(..) => "BatchInsert",
         UpsertSyncedArticles { .. } => "UpsertSyncedArticles",
         DeleteStatuses(..) => "DeleteStatuses",
+        DeleteNonDecimalArticles(..) => "DeleteNonDecimalArticles",
         FetchByFeeds(..) => "FetchByFeeds",
         FetchByFeedFiltered(..) => "FetchByFeedFiltered",
         FetchByFeedsFiltered(..) => "FetchByFeedsFiltered",

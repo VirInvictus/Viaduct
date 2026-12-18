@@ -1459,6 +1459,17 @@ impl Account {
     /// Server-affirmed article deletion (NNW `Account.deleteStatuses`,
     /// Miniflux 404 backfill): drops the status rows so server-deleted
     /// entries stop being re-requested forever. Empty input is a no-op.
+    /// See `ArticlesDbOp::DeleteNonDecimalArticles`.
+    pub async fn delete_non_decimal_articles(&self) -> Result<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.db_tx
+            .send(DbOp::Articles(ArticlesDbOp::DeleteNonDecimalArticles(tx)))
+            .await
+            .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
+        rx.await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+    }
+
     pub async fn delete_statuses(&self, article_ids: Vec<String>) -> Result<usize> {
         let (tx, rx) = oneshot::channel();
         self.db_tx

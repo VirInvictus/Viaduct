@@ -187,6 +187,9 @@ pub enum ArticlesDbOp {
     /// introduced for Miniflux 404 missing-article backfill so server-deleted
     /// entries stop being re-requested forever). Empty input is a no-op.
     DeleteStatuses(Vec<String>, oneshot::Sender<Result<usize>>),
+    /// Drop articles and statuses whose id isn't a decimal sync-service id
+    /// (the old hashed Inoreader rows). Returns the articles removed.
+    DeleteNonDecimalArticles(oneshot::Sender<Result<usize>>),
     UpsertStatuses(Vec<ArticleStatus>, oneshot::Sender<Result<()>>),
     FetchByFeed(
         String,
@@ -552,6 +555,10 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
             let res = upsert_synced_articles(conn, articles, default_read);
             let _ = reply.send(res);
         }
+        ArticlesDbOp::DeleteNonDecimalArticles(tx) => {
+            let res = delete_non_decimal_articles(conn);
+            let _ = tx.send(res);
+        }
         ArticlesDbOp::DeleteStatuses(ids, tx) => {
             let res = delete_statuses(conn, &ids);
             let _ = tx.send(res);
@@ -835,6 +842,22 @@ fn upsert_synced_articles(
     }
     tx.commit()?;
     Ok(per_feed_new)
+}
+
+/// See `ArticlesDbOp::DeleteNonDecimalArticles`. Sync-service ids are
+/// signed decimal integers; the hashed ids are 32 hex digits.
+fn delete_non_decimal_articles(conn: &mut Connection) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let removed = tx.execute(
+        "DELETE FROM articles WHERE ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = ''",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM statuses WHERE ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = ''",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 fn delete_statuses(conn: &mut Connection, ids: &[String]) -> Result<usize> {
@@ -3361,5 +3384,36 @@ mod tests {
         assert!(fts_integrity_ok(&conn));
         assert_eq!(search(&mut conn, "fresh").unwrap().len(), 1);
         assert!(search(&mut conn, "old").unwrap().is_empty());
+    }
+
+    /// The one-time Inoreader id move drops hashed rows and keeps rows
+    /// stored under the server's signed decimal ids.
+    #[test]
+    fn delete_non_decimal_articles_keeps_sync_service_ids() {
+        let mut conn = in_memory();
+        let hashed = article_id_for("feed/https://example.com/", "123");
+        batch_insert(
+            &mut conn,
+            vec![
+                fts_article("1234567890", "kept", "kept"),
+                fts_article("-42", "negative kept", "kept"),
+                fts_article(&hashed, "dropped", "dropped"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES (?1, 0, 1, 0)",
+            [&hashed],
+        )
+        .unwrap();
+        assert_eq!(delete_non_decimal_articles(&mut conn).unwrap(), 1);
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 2);
+        let statuses: i64 = conn
+            .query_row("SELECT COUNT(*) FROM statuses", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(statuses, 0);
     }
 }

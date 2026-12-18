@@ -631,13 +631,13 @@ async fn run_refresh_with_tally(
     progress: Option<RefreshProgress>,
     activity_log: Option<Arc<crate::network::activity::ActivityLog>>,
 ) -> RefreshTally {
-    // A Miniflux account's feeds are fetched by the server itself; the
-    // delegate's sync is the entire content path. The per-feed HTTP
-    // refresher must not also fetch them: the refresher keys articles
-    // by RSS-guid while the sync keys them by Miniflux entry id, so the
-    // same article would land in the database twice under two ids with
-    // its status split between them. The cycle becomes sync-only.
-    let (paired, feeds_attempted): (Vec<_>, usize) = if account.is_miniflux_account() {
+    // A sync account's feeds (Miniflux and Inoreader) are fetched by the
+    // server itself; the delegate's sync is the entire content path. The
+    // per-feed HTTP refresher must not also fetch them: the refresher keys
+    // articles by RSS-guid while the sync keys them by the server's item
+    // id, so the same article would land in the database twice under two
+    // ids with its status split between them. The cycle becomes sync-only.
+    let (paired, feeds_attempted): (Vec<_>, usize) = if !account.is_local_account() {
         (Vec::new(), 0)
     } else {
         let n = paired.len();
