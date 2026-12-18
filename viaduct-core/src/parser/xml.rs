@@ -70,6 +70,7 @@ pub struct OpmlItem {
 }
 
 pub fn parse_feed(data: &[u8], feed_url: &str) -> Result<ParsedFeed> {
+    let data = &*crate::parser::encoding::xml_to_utf8(data);
     let mut reader = Reader::from_reader(data);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -2036,6 +2037,34 @@ mod tests {
 </feed>"#;
         let feed = parse_atom(xml, "https://example.com/feed").unwrap();
         assert_eq!(feed.items[0].title.as_deref(), Some("Real Entry Title"));
+    }
+
+    #[test]
+    fn latin1_feed_keeps_its_titles_and_text() {
+        // Regression: a feed declared ISO-8859-1 parsed to "Untitled" items
+        // with empty bodies, because text that wasn't valid UTF-8 was
+        // skipped. The parser now transcodes by the declared encoding.
+        let mut xml = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\
+<rss version=\"2.0\"><channel><title>Caf"
+            .to_vec();
+        xml.push(0xE9);
+        xml.extend_from_slice(b"</title><item><guid>1</guid><title>R");
+        xml.push(0xE9);
+        xml.extend_from_slice(b"sum");
+        xml.push(0xE9);
+        xml.extend_from_slice(b"</title><description>Na");
+        xml.push(0xEF);
+        xml.extend_from_slice(b"ve text</description></item></channel></rss>");
+        let feed = parse_feed(&xml, "https://example.com/feed").unwrap();
+        assert_eq!(feed.title.as_deref(), Some("Café"));
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].title.as_deref(), Some("Résumé"));
+        let body = feed.items[0]
+            .content_html
+            .as_deref()
+            .or(feed.items[0].summary.as_deref())
+            .unwrap_or_default();
+        assert!(body.contains("Naïve text"), "{body:?}");
     }
 
     #[test]
