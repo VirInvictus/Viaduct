@@ -40,6 +40,12 @@ pub struct Account {
     read_tx: Option<cbc::Sender<ArticlesDbOp>>,
     sync_tx: mpsc::Sender<SyncDbOp>,
     opml_writer: OpmlWriter,
+    /// In-memory copy of the subscription list and the lock every edit
+    /// holds from read to queued save. Edits used to read `local.opml`
+    /// from disk while the previous edit's save was still waiting out the
+    /// writer's 500 ms debounce, so of two quick changes only the later
+    /// one reached the file (both reported success).
+    opml: tokio::sync::Mutex<Option<OpmlFile>>,
     delegate: Arc<dyn AccountDelegate>,
 }
 
@@ -112,6 +118,7 @@ impl Account {
             read_tx,
             sync_tx,
             opml_writer,
+            opml: tokio::sync::Mutex::new(None),
             delegate,
         };
 
@@ -128,20 +135,59 @@ impl Account {
         Ok(account)
     }
 
+    /// The current subscription list: the latest edit, even while its save
+    /// is still pending.
     pub async fn load_opml(&self) -> Result<OpmlFile> {
-        let path = opml_path()?;
-        if !path.exists() {
-            return Ok(OpmlFile {
-                folders: Vec::new(),
-                standalone_feeds: Vec::new(),
-            });
-        }
-        let xml = tokio::fs::read_to_string(&path).await?;
-        crate::database::opml::parse_opml(&xml)
+        let mut cached = self.opml.lock().await;
+        Ok(Self::cached_opml(&mut cached).await?.clone())
     }
 
+    /// Replace the whole subscription list. Prefer [`Account::update_opml`]
+    /// for edits, which can't lose a concurrent change.
     pub async fn save_opml(&self, file: OpmlFile) -> Result<()> {
-        self.opml_writer.save(file).await
+        let pending = {
+            let mut cached = self.opml.lock().await;
+            *cached = Some(file.clone());
+            self.opml_writer.queue(file).await?
+        };
+        OpmlWriter::wait(pending).await
+    }
+
+    /// Read-modify-write the subscription list as one step: `edit` runs on
+    /// the latest list under the edit lock and the result is queued for
+    /// saving before the lock is released, so concurrent edits apply one
+    /// after the other. `edit` returns whether it changed anything (plus
+    /// any value for the caller); nothing is saved when it didn't.
+    pub async fn update_opml<R>(&self, edit: impl FnOnce(&mut OpmlFile) -> (bool, R)) -> Result<R> {
+        let (pending, value) = {
+            let mut cached = self.opml.lock().await;
+            let opml = Self::cached_opml(&mut cached).await?;
+            let (changed, value) = edit(opml);
+            if !changed {
+                return Ok(value);
+            }
+            let snapshot = opml.clone();
+            (self.opml_writer.queue(snapshot).await?, value)
+        };
+        OpmlWriter::wait(pending).await?;
+        Ok(value)
+    }
+
+    async fn cached_opml(cached: &mut Option<OpmlFile>) -> Result<&mut OpmlFile> {
+        if cached.is_none() {
+            let path = opml_path()?;
+            let file = if path.exists() {
+                let xml = tokio::fs::read_to_string(&path).await?;
+                crate::database::opml::parse_opml(&xml)?
+            } else {
+                OpmlFile {
+                    folders: Vec::new(),
+                    standalone_feeds: Vec::new(),
+                }
+            };
+            *cached = Some(file);
+        }
+        Ok(cached.as_mut().expect("filled above"))
     }
 
     // --- ArticlesDatabase API ---
@@ -638,10 +684,12 @@ impl Account {
         let xml = tokio::fs::read_to_string(path.as_ref()).await?;
         let parsed = parse_opml(&xml)?;
         let normalized = normalize_opml(parsed);
-        let existing = self.load_opml().await?;
-        let (merged, added) = merge_opml(&existing, normalized);
-        self.save_opml(merged).await?;
-        Ok(added)
+        self.update_opml(|opml| {
+            let (merged, added) = merge_opml(opml, normalized);
+            *opml = merged;
+            (!added.is_empty(), added)
+        })
+        .await
     }
 
     /// Export the current `OpmlFile` to a user-chosen path. Port of NNW
@@ -678,7 +726,6 @@ impl Account {
             .delegate
             .server_add_feed(self.clone(), &feed_url, folder_name.as_deref())
             .await?;
-        let mut opml = self.load_opml().await?;
         let feed = Feed {
             id: server_id.unwrap_or_else(|| feed_url.clone()),
             url: feed_url,
@@ -687,37 +734,8 @@ impl Account {
             home_page_url,
         };
 
-        let placed_feed = match folder_name {
-            Some(folder) => {
-                if let Some(existing_folder) = opml.folders.iter_mut().find(|f| f.name == folder) {
-                    if let Some(existing) = existing_folder.feeds.iter().find(|x| x.url == feed.url)
-                    {
-                        existing.clone()
-                    } else {
-                        existing_folder.feeds.push(feed.clone());
-                        feed
-                    }
-                } else {
-                    opml.folders.push(Folder {
-                        name: folder,
-                        external_id: None,
-                        feeds: vec![feed.clone()],
-                    });
-                    feed
-                }
-            }
-            None => {
-                if let Some(existing) = opml.standalone_feeds.iter().find(|x| x.url == feed.url) {
-                    existing.clone()
-                } else {
-                    opml.standalone_feeds.push(feed.clone());
-                    feed
-                }
-            }
-        };
-
-        self.save_opml(opml).await?;
-        Ok(placed_feed)
+        self.update_opml(|opml| place_feed(opml, feed, folder_name))
+            .await
     }
 
     /// Remove a feed from the OPML hierarchy by URL. Sweeps both the
@@ -752,27 +770,12 @@ impl Account {
             .server_delete_feed(self.clone(), &feed_id)
             .await?;
 
-        let mut opml = opml;
-        let mut removed = false;
-
-        let original_standalone = opml.standalone_feeds.len();
-        opml.standalone_feeds.retain(|f| f.url != feed_url);
-        if opml.standalone_feeds.len() != original_standalone {
-            removed = true;
-        }
-
-        for folder in opml.folders.iter_mut() {
-            let original_len = folder.feeds.len();
-            folder.feeds.retain(|f| f.url != feed_url);
-            if folder.feeds.len() != original_len {
-                removed = true;
-            }
-        }
-
-        if removed {
-            self.save_opml(opml).await?;
-        }
-        Ok(removed)
+        let feed_url = feed_url.to_string();
+        self.update_opml(|opml| {
+            let removed = remove_feed_entries(opml, &feed_url);
+            (removed, removed)
+        })
+        .await
     }
 
     /// v2.1.0: set the user-visible display name for a feed. Stored as
@@ -809,28 +812,22 @@ impl Account {
                 .await?;
         }
 
-        let mut opml = opml;
-        let mut changed = false;
-
-        for feed in opml.standalone_feeds.iter_mut() {
-            if feed.url == feed_url {
-                feed.edited_name = edited.clone();
-                changed = true;
-            }
-        }
-        for folder in opml.folders.iter_mut() {
-            for feed in folder.feeds.iter_mut() {
+        let feed_url = feed_url.to_string();
+        self.update_opml(|opml| {
+            let mut changed = false;
+            for feed in opml
+                .standalone_feeds
+                .iter_mut()
+                .chain(opml.folders.iter_mut().flat_map(|f| f.feeds.iter_mut()))
+            {
                 if feed.url == feed_url {
                     feed.edited_name = edited.clone();
                     changed = true;
                 }
             }
-        }
-
-        if changed {
-            self.save_opml(opml).await?;
-        }
-        Ok(changed)
+            (changed, changed)
+        })
+        .await
     }
 
     /// v2.1.0: create an empty folder. No-ops + returns false when a
@@ -845,7 +842,7 @@ impl Account {
         if trimmed.is_empty() {
             return Ok(false);
         }
-        let mut opml = self.load_opml().await?;
+        let opml = self.load_opml().await?;
         if opml.folders.iter().any(|f| f.name == trimmed) {
             return Ok(false);
         }
@@ -853,13 +850,18 @@ impl Account {
             .delegate
             .server_create_folder(self.clone(), &trimmed)
             .await?;
-        opml.folders.push(Folder {
-            name: trimmed,
-            external_id,
-            feeds: Vec::new(),
-        });
-        self.save_opml(opml).await?;
-        Ok(true)
+        self.update_opml(|opml| {
+            if opml.folders.iter().any(|f| f.name == trimmed) {
+                return (false, false);
+            }
+            opml.folders.push(Folder {
+                name: trimmed,
+                external_id,
+                feeds: Vec::new(),
+            });
+            (true, true)
+        })
+        .await
     }
 
     /// v2.1.0: relocate a feed between standalone-list and folders.
@@ -873,46 +875,27 @@ impl Account {
         feed_url: &str,
         target_folder: Option<String>,
     ) -> Result<bool> {
-        let mut opml = self.load_opml().await?;
+        let opml = self.load_opml().await?;
 
-        // Locate + remove from current home, capturing the Feed value so
-        // we can reinsert it at the destination.
-        let mut current: Option<Feed> = None;
-        let mut current_was_standalone = false;
-        let mut current_folder: Option<String> = None;
-
-        if let Some(idx) = opml.standalone_feeds.iter().position(|f| f.url == feed_url) {
-            current = Some(opml.standalone_feeds.remove(idx));
-            current_was_standalone = true;
-        } else {
-            for folder in opml.folders.iter_mut() {
-                if let Some(idx) = folder.feeds.iter().position(|f| f.url == feed_url) {
-                    current = Some(folder.feeds.remove(idx));
-                    current_folder = Some(folder.name.clone());
-                    break;
-                }
-            }
-        }
-        let Some(feed) = current else {
+        // Locate the feed's current home.
+        let located = opml
+            .standalone_feeds
+            .iter()
+            .find(|f| f.url == feed_url)
+            .map(|f| (f.clone(), None))
+            .or_else(|| {
+                opml.folders.iter().find_map(|folder| {
+                    folder
+                        .feeds
+                        .iter()
+                        .find(|f| f.url == feed_url)
+                        .map(|f| (f.clone(), Some(folder.name.clone())))
+                })
+            });
+        let Some((feed, current_folder)) = located else {
             return Ok(false);
         };
-
-        // Detect a no-op: same destination as current location.
-        let same_destination = match (&target_folder, &current_folder, current_was_standalone) {
-            (None, _, true) => true,
-            (Some(target), Some(current_name), false) => target == current_name,
-            _ => false,
-        };
-        if same_destination {
-            // Reinsert without saving.
-            match target_folder {
-                Some(ref name) => {
-                    if let Some(folder) = opml.folders.iter_mut().find(|f| &f.name == name) {
-                        folder.feeds.push(feed);
-                    }
-                }
-                None => opml.standalone_feeds.push(feed),
-            }
+        if current_folder == target_folder {
             return Ok(false);
         }
 
@@ -927,23 +910,35 @@ impl Account {
             )
             .await?;
 
-        match target_folder {
-            None => opml.standalone_feeds.push(feed),
-            Some(target) => {
-                if let Some(folder) = opml.folders.iter_mut().find(|f| f.name == target) {
-                    folder.feeds.push(feed);
-                } else {
-                    opml.folders.push(Folder {
-                        name: target,
-                        external_id: None,
-                        feeds: vec![feed],
-                    });
+        // Apply to the latest list: sweep every location for the feed, then
+        // insert it at the destination (creating the folder if needed).
+        let feed_url = feed_url.to_string();
+        self.update_opml(|opml| {
+            let feed = opml
+                .standalone_feeds
+                .iter()
+                .chain(opml.folders.iter().flat_map(|f| f.feeds.iter()))
+                .find(|f| f.url == feed_url)
+                .cloned()
+                .unwrap_or(feed);
+            remove_feed_entries(opml, &feed_url);
+            match target_folder {
+                None => opml.standalone_feeds.push(feed),
+                Some(target) => {
+                    if let Some(folder) = opml.folders.iter_mut().find(|f| f.name == target) {
+                        folder.feeds.push(feed);
+                    } else {
+                        opml.folders.push(Folder {
+                            name: target,
+                            external_id: None,
+                            feeds: vec![feed],
+                        });
+                    }
                 }
             }
-        }
-
-        self.save_opml(opml).await?;
-        Ok(true)
+            (true, true)
+        })
+        .await
     }
 
     pub async fn cleanup_orphaned_settings(&self) -> Result<()> {
@@ -1466,6 +1461,53 @@ impl Account {
     pub fn is_miniflux_account(&self) -> bool {
         self.delegate.is_miniflux()
     }
+}
+
+/// Put `feed` into `folder` (created if missing) or the top level, unless
+/// a feed with the same URL is already there. Returns whether the list
+/// changed and the feed as placed (the existing entry when there was one).
+fn place_feed(opml: &mut OpmlFile, feed: Feed, folder: Option<String>) -> (bool, Feed) {
+    match folder {
+        Some(folder) => {
+            if let Some(existing_folder) = opml.folders.iter_mut().find(|f| f.name == folder) {
+                if let Some(existing) = existing_folder.feeds.iter().find(|x| x.url == feed.url) {
+                    (false, existing.clone())
+                } else {
+                    existing_folder.feeds.push(feed.clone());
+                    (true, feed)
+                }
+            } else {
+                opml.folders.push(Folder {
+                    name: folder,
+                    external_id: None,
+                    feeds: vec![feed.clone()],
+                });
+                (true, feed)
+            }
+        }
+        None => {
+            if let Some(existing) = opml.standalone_feeds.iter().find(|x| x.url == feed.url) {
+                (false, existing.clone())
+            } else {
+                opml.standalone_feeds.push(feed.clone());
+                (true, feed)
+            }
+        }
+    }
+}
+
+/// Drop every entry for `feed_url`, top level and folders. Empty folders
+/// stay (NNW: folders are user-curated). Returns whether one was removed.
+fn remove_feed_entries(opml: &mut OpmlFile, feed_url: &str) -> bool {
+    let before =
+        opml.standalone_feeds.len() + opml.folders.iter().map(|f| f.feeds.len()).sum::<usize>();
+    opml.standalone_feeds.retain(|f| f.url != feed_url);
+    for folder in opml.folders.iter_mut() {
+        folder.feeds.retain(|f| f.url != feed_url);
+    }
+    let after =
+        opml.standalone_feeds.len() + opml.folders.iter().map(|f| f.feeds.len()).sum::<usize>();
+    after != before
 }
 
 fn opml_feed_urls(opml: &OpmlFile) -> Vec<String> {

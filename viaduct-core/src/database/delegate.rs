@@ -354,13 +354,16 @@ impl InoreaderAccountDelegate {
 
         match (subscription_items, tag_items) {
             (Some(subscriptions), Some(tags)) => {
-                let existing_opml = account.load_opml().await?;
-                let synced_opml = crate::database::opml::sync_inoreader_account(
-                    &existing_opml,
-                    subscriptions,
-                    tags,
-                );
-                account.save_opml(synced_opml).await?;
+                account
+                    .update_opml(|opml| {
+                        *opml = crate::database::opml::sync_inoreader_account(
+                            opml,
+                            subscriptions,
+                            tags,
+                        );
+                        (true, ())
+                    })
+                    .await?;
 
                 // Markers commit only after the reconcile is applied, so an
                 // interrupted cycle can't 304 away its own retry (the
@@ -1346,10 +1349,12 @@ impl MinifluxAccountDelegate {
             .retrieve_categories(&endpoint, &credentials)
             .await?;
         let feeds = self.caller.retrieve_feeds(&endpoint, &credentials).await?;
-        let existing_opml = account.load_opml().await?;
-        let synced =
-            crate::database::opml::sync_miniflux_account(&existing_opml, &categories, &feeds);
-        account.save_opml(synced).await?;
+        account
+            .update_opml(|opml| {
+                *opml = crate::database::opml::sync_miniflux_account(opml, &categories, &feeds);
+                (true, ())
+            })
+            .await?;
 
         let is_initial_sync = account
             .db_info_get("miniflux-last-article-fetch")
@@ -1508,13 +1513,18 @@ impl AccountDelegate for MinifluxAccountDelegate {
                                 .await?;
                             // Stamp the folder's external id so this
                             // and future feeds land in the same one.
-                            let mut opml = account.load_opml().await?;
-                            if let Some(existing) =
-                                opml.folders.iter_mut().find(|f| &f.name == name)
-                            {
-                                existing.external_id = Some(category.category_id.to_string());
-                            }
-                            account.save_opml(opml).await?;
+                            let category_id = category.category_id.to_string();
+                            account
+                                .update_opml(|opml| {
+                                    match opml.folders.iter_mut().find(|f| &f.name == name) {
+                                        Some(existing) => {
+                                            existing.external_id = Some(category_id);
+                                            (true, ())
+                                        }
+                                        None => (false, ()),
+                                    }
+                                })
+                                .await?;
                             category.category_id
                         }
                     }
