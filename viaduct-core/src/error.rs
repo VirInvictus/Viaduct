@@ -29,6 +29,12 @@ pub enum ViaductError {
     #[error(transparent)]
     Parse(#[from] ParseError),
 
+    /// Miniflux-specific sync errors (server too old, endpoint not a
+    /// Miniflux server, entries changing mid-scan). Transparent over
+    /// `miniflux::MinifluxError`, whose Display strings are user-facing.
+    #[error(transparent)]
+    Miniflux(#[from] crate::network::miniflux::MinifluxError),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 

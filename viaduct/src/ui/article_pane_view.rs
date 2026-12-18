@@ -594,11 +594,22 @@ impl ArticlePaneView {
             None => article_renderer::select_for_dark_mode(is_dark),
         };
 
+        // NNW `0937d656b`: feeds whose content starts with the article's
+        // own styled title get an empty title substitution so the title
+        // stops rendering twice. Reader View content comes from the web
+        // page, not the feed, so it keeps the title (upstream's
+        // `extractedArticle == nil` gate; `from_raw` is that gate).
+        let title_in_content =
+            from_raw && article_renderer::content_includes_title(state.feed_url.as_deref());
         let subs = article_renderer::ArticleSubstitutions {
             // NNW sanitizedTitle port (v3.2.0): the harmless inline
             // subset (<em>, <b>, <abbr>…) renders as markup instead of
             // literal escaped text; everything else is escaped.
-            title: crate::text::sanitized_title(&state.title, true),
+            title: if title_in_content {
+                String::new()
+            } else {
+                crate::text::sanitized_title(&state.title, true)
+            },
             body: body_for_render,
             preferred_link: article_renderer::safe_article_url(
                 state.article_url.as_deref().unwrap_or_default(),

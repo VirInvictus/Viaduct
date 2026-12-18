@@ -59,6 +59,9 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     register(window, "toggle-sidebar", |w| w.act_toggle_sidebar());
     register(window, "shortcuts", |w| w.act_shortcuts());
     register(window, "preferences", |w| w.act_preferences());
+    register(window, "add-miniflux-account", |w| {
+        crate::ui::miniflux_account_dialog::present(w);
+    });
     register(window, "update-credentials", |w| {
         crate::ui::update_credentials_dialog::present(w);
     });

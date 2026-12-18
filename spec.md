@@ -1,6 +1,6 @@
 # viaduct: Application Specification
 
-**Version:** 4.4.4  
+**Version:** 4.5.0  
 **Target:** GTK4 ≥ 4.16, WebKitGTK 6.0, Wayland (Hyprland or GNOME). *(libadwaita dropped in v3.0.0; §12 is the post-libadwaita design contract.)*  
 **Language:** Rust (2024 Edition)  
 **Build System:** Cargo workspace (`viaduct-core` + `viaduct`) / Meson wrapper for Flatpak packaging  
@@ -10,9 +10,9 @@
 
 ## 1. Mission Statement
 
-viaduct is a fast, native Linux RSS reader (GTK4, no libadwaita as of v3.0.0) achieving full feature-parity with NetNewsWire's **local and Inoreader accounts**. It is a direct translation of the NetNewsWire architectural philosophy (strict background threading, aggressive SQLite caching, and native text rendering) into the Linux ecosystem via Rust and GTK4. It runs on GNOME, Hyprland, or any Wayland desktop.
+viaduct is a fast, native Linux RSS reader (GTK4, no libadwaita as of v3.0.0) achieving feature-parity with NetNewsWire's account model for **local, Inoreader, and self-hosted Miniflux accounts**. It is a direct translation of the NetNewsWire architectural philosophy (strict background threading, aggressive SQLite caching, and native text rendering) into the Linux ecosystem via Rust and GTK4. It runs on GNOME, Hyprland, or any Wayland desktop.
 
-Design philosophy: **Speed and Data Sovereignty.** viaduct handles massive subscription lists without locking the UI thread. It targets the memory envelope set in §10: idle in the 400–500 MB band with realistic peak under 600 MB (the original "idle 100–300 MB, peak 500 MB" target proved unreachable under the toolkit; §11 is the post-mortem), trading ultra-minimalist asceticism for rock-solid performance and offline image caching. Other remote sync engines are out of scope; the app supports local accounts and Inoreader sync.
+Design philosophy: **Speed and Data Sovereignty.** viaduct handles massive subscription lists without locking the UI thread. It targets the memory envelope set in §10: idle in the 400–500 MB band with realistic peak under 600 MB (the original "idle 100–300 MB, peak 500 MB" target proved unreachable under the toolkit; §11 is the post-mortem), trading ultra-minimalist asceticism for rock-solid performance and offline image caching. Other remote sync engines are out of scope; the app supports local, Inoreader, and self-hosted Miniflux accounts.
 
 ---
 
@@ -145,7 +145,7 @@ Virtual feeds generated dynamically via SQLite queries, automatically updating a
 ### 4.2 Accounts (Local Shipped in v1.0; Inoreader Shipped Post-1.0)
 viaduct shipped a single account type in v1.0: **Local**. OPML intake, direct RSS/Atom/JSON Feed fetching, all state stored on disk under `$XDG_DATA_HOME/viaduct/`.
 
-Inoreader sync shipped post-1.0 (v3.6.0) and is a first-class account type alongside Local, driven once per refresh cycle. The remaining remote sync engines (Feedbin, Miniflux, FreshRSS, CloudKit, NewsBlur) are explicitly out of scope. They may be added someday, but only if they can be implemented without compromising the local-first architecture or the RAM budget (§10).
+Inoreader sync shipped post-1.0 (v3.6.0) and is a first-class account type alongside Local, driven once per refresh cycle. **Miniflux (self-hosted) shipped in v4.5.0** as the third account type, a port of NNW PR #5405: a native REST `/v1` client (API token or Basic auth), server-side article fetching through `changed_after` windows (the per-feed HTTP refresher is skipped for Miniflux accounts; see the identity note in `Account::is_miniflux_account`), the first server-affirmed article-deletion flow (a 404 during missing-article backfill drops the statuses), folder = category reconciliation keyed by server id, and version detection with pre-2.3.2 fallbacks. Single-account: the active backend is whichever credentials are stored (Inoreader wins when both are present). The remaining remote sync engines (Feedbin, FreshRSS, CloudKit, NewsBlur) are explicitly out of scope. They may be added someday, but only if they can be implemented without compromising the local-first architecture or the RAM budget (§10).
 
 ### 4.3 Reader View (Local, On-Demand)
 A local Readability-style extractor for truncated feeds. Runs on-demand only (hotkey or toolbar), never eagerly, in-process via `tokio::task::spawn_blocking` (shipped v1.1.0/Phase 10; the original "subprocess or cut" contingency predates it and no longer exists). Input HTML is capped at 5 MB before extraction; measured cost is ~5 MB over the post-warmup peak for ten extractions, noise against the §10 envelope. NetNewsWire's Reader View calls a remote Mercury service, which is not an option here.
@@ -196,7 +196,7 @@ All state lives under `$XDG_DATA_HOME/viaduct/`:
 * `local.opml`: feed + folder hierarchy (coalesced save, ~500 ms debounce, atomic temp-file + rename).
 * `articles.sqlite`: `articles`, `statuses`, `authors`, `authorsLookup`, FTS5 `search`.
 * `feed-settings.sqlite`: the per-feed cache (ETag, Last-Modified, Cache-Control, favicon URLs, edited names, authors JSON, folder-relationship JSON, last-check date, per-feed Reader View preference, the Inoreader list conditional-GET markers).
-* `sync.sqlite`: the `syncStatus` queue (Inoreader accounts only; local accounts wipe it at startup).
+* `sync.sqlite`: the `syncStatus` queue (remote accounts only; local accounts wipe it at startup).
 
 Image and favicon caches live under `$XDG_CACHE_HOME/viaduct/`.
 

@@ -89,6 +89,13 @@ pre, code {\n\
 .articleTitle, .articleDateline, .articleDatelineTitle, .articleBody {\n\
   text-autospace: normal;\n\
 }\n\
+/* NNW `bcd8717bd`: no gap for an empty title — untitled articles, and\n\
+ * feeds whose content includes the title (reactormag,\n\
+ * `content_includes_title`), where the substitution is blanked and the\n\
+ * theme's title anchor renders empty. */\n\
+.articleTitle:has(a:empty) {\n\
+  display: none;\n\
+}\n\
 /* v2.0.0-pre6: thinner scrollbar driven by `currentColor` so the\n\
  * thumb adopts the page's text color (which respects\n\
  * `prefers-color-scheme` already) — closer to libadwaita's overlay\n\
@@ -983,6 +990,20 @@ const FEED_DOMAINS_WITH_PARAGRAPHS_SEPARATED_BY_RETURNS: &[&str] = &["slashdot.o
 /// NNW `a44cfe13c`: the home page is matched too, so a feed subscribed
 /// through a proxy such as FeedBurner (feed URL on the proxy's domain)
 /// still gets its special cases.
+/// NNW `0937d656b`: these feeds' content starts with the article's own
+/// styled title, so the article view blanks the `[[title]]`
+/// substitution rather than rendering the title twice. Exact URL match
+/// (upstream keys the same list on the exact feed URL). The empty-title
+/// hide (NNW `bcd8717bd`, in [`VIADUCT_PANE_OVERRIDE_CSS`]) removes the
+/// leftover gap.
+const FEED_URLS_WITH_TITLE_IN_CONTENT: &[&str] = &["https://reactormag.com/feed/"];
+
+/// See [`FEED_URLS_WITH_TITLE_IN_CONTENT`]. Port of NNW
+/// `ArticleRenderingSpecialCases.contentIncludesTitle(feedURL:)`.
+pub fn content_includes_title(feed_url: Option<&str>) -> bool {
+    feed_url.is_some_and(|url| FEED_URLS_WITH_TITLE_IN_CONTENT.contains(&url))
+}
+
 pub fn insert_paragraph_tags_if_needed(
     html: &str,
     feed_url: Option<&str>,
@@ -1836,6 +1857,15 @@ mod tests {
         // override: `hidden` here would clip long articles again (the
         // v1.1.0-pre1.6 bug that motivated this sheet).
         assert!(VIADUCT_PANE_OVERRIDE_CSS.contains("overflow: auto !important;"));
+    }
+
+    // --- content_includes_title (NNW `0937d656b`) ---
+    #[test]
+    fn content_includes_title_exact_match_only() {
+        assert!(content_includes_title(Some("https://reactormag.com/feed/")));
+        assert!(!content_includes_title(Some("https://reactormag.com/feed")));
+        assert!(!content_includes_title(Some("https://example.com/feed/")));
+        assert!(!content_includes_title(None));
     }
 
     // --- insert_paragraph_tags_if_needed (NNW `06ff4cbb6`, #5460) ---

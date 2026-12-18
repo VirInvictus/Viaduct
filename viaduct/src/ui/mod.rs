@@ -23,6 +23,7 @@ pub mod article_renderer;
 pub mod article_renderer_widget;
 pub mod avatar;
 pub mod batch;
+pub mod miniflux_account_dialog;
 pub mod preferences_dialog;
 pub mod reader_view;
 pub mod refresh;

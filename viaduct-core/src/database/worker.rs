@@ -144,6 +144,8 @@ fn articles_op_label(op: &crate::database::articles::ArticlesDbOp) -> &'static s
     use crate::database::articles::ArticlesDbOp::*;
     match op {
         BatchInsert(..) => "BatchInsert",
+        UpsertSyncedArticles { .. } => "UpsertSyncedArticles",
+        DeleteStatuses(..) => "DeleteStatuses",
         FetchByFeeds(..) => "FetchByFeeds",
         FetchByFeedFiltered(..) => "FetchByFeedFiltered",
         FetchByFeedsFiltered(..) => "FetchByFeedsFiltered",

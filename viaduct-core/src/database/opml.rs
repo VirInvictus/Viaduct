@@ -42,6 +42,31 @@ pub struct Outline {
     pub xml_url: Option<String>,
     #[serde(rename = "@htmlUrl", skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// Server-assigned folder external ID (matching NNW `Folder.swift`'s
+    /// `nnw_externalID` attribute). Internal to `local.opml`; never emitted
+    /// by user-facing `serialize_account_opml`.
+    #[serde(
+        rename = "@nnw_externalID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_id: Option<String>,
+    /// Non-URL feed ID (e.g., Miniflux integer feed ID or Inoreader stream ID)
+    /// persisted in `local.opml` so startup cleanup and timeline queries see
+    /// the real `feed_id` before the first sync completes. Internal only.
+    #[serde(
+        rename = "@viaduct_feedID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub feed_id: Option<String>,
+    /// User-edited display name override persisted in `local.opml`.
+    #[serde(
+        rename = "@viaduct_editedName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub edited_name: Option<String>,
     #[serde(rename = "outline", default)]
     pub outlines: Vec<Outline>,
 }
@@ -72,7 +97,12 @@ pub fn parse_opml(xml: &str) -> Result<OpmlFile> {
                 .title
                 .or(outline.text)
                 .unwrap_or_else(|| "Unnamed Folder".to_string());
-            folders.push(Folder { name, feeds });
+            let external_id = outline.external_id.filter(|s| !s.is_empty());
+            folders.push(Folder {
+                name,
+                external_id,
+                feeds,
+            });
         }
     }
 
@@ -140,7 +170,11 @@ fn walk_top_level(
                 let mut folder_seen: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 flatten_named_folder(&outline.outlines, &mut feeds, &mut folder_seen);
-                folders.push(Folder { name, feeds });
+                folders.push(Folder {
+                    name,
+                    external_id: outline.external_id.clone().filter(|s| !s.is_empty()),
+                    feeds,
+                });
             }
         }
     }
@@ -190,6 +224,9 @@ fn feed_to_outline(feed: &Feed) -> Outline {
         type_: Some("rss".to_string()),
         xml_url: Some(feed.url.clone()),
         html_url: feed.home_page_url.clone(),
+        external_id: None,
+        feed_id: (feed.id != feed.url).then(|| feed.id.clone()),
+        edited_name: feed.edited_name.clone(),
         outlines: Vec::new(),
     }
 }
@@ -201,6 +238,9 @@ fn folder_to_outline(folder: &Folder) -> Outline {
         type_: None,
         xml_url: None,
         html_url: None,
+        external_id: folder.external_id.clone(),
+        feed_id: None,
+        edited_name: None,
         outlines: folder.feeds.iter().map(feed_to_outline).collect(),
     }
 }
@@ -250,6 +290,7 @@ pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Fee
             None => {
                 merged.folders.push(Folder {
                     name: folder.name.clone(),
+                    external_id: folder.external_id.clone(),
                     feeds: Vec::new(),
                 });
                 merged.folders.len() - 1
@@ -265,6 +306,165 @@ pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Fee
     }
 
     (merged, added)
+}
+
+/// Reconcile the OPML tree against a Miniflux server's categories and
+/// feeds. Port of the Miniflux delegate's `syncFolders` / `syncFeeds` /
+/// `syncFeedFolderRelationship` (upstream matches by external id, not
+/// name, so renaming a category keeps its folder). The server is
+/// authoritative: folders = categories, each feed lives in its
+/// category's folder, a feed no longer on the server is dropped, and
+/// the server owns feed titles (an edited_name cannot outlive the
+/// server's rename — the user-facing rename path renames server-side
+/// first). A category-less feed (a lenient decode on older servers)
+/// keeps its current placement.
+pub fn sync_miniflux_account(
+    existing: &OpmlFile,
+    categories: &[crate::network::miniflux::MinifluxCategory],
+    feeds: &[crate::network::miniflux::MinifluxFeed],
+) -> OpmlFile {
+    // The server's feed set, keyed by integer id, in server order.
+    let mut built: std::collections::HashMap<i64, Feed> = std::collections::HashMap::new();
+    let mut existing_by_id: std::collections::HashMap<&str, &Feed> =
+        std::collections::HashMap::new();
+    let mut existing_by_url: std::collections::HashMap<&str, &Feed> =
+        std::collections::HashMap::new();
+    for feed in existing
+        .standalone_feeds
+        .iter()
+        .chain(existing.folders.iter().flat_map(|f| f.feeds.iter()))
+    {
+        existing_by_id.insert(feed.id.as_str(), feed);
+        existing_by_url.insert(feed.url.as_str(), feed);
+    }
+    for feed in feeds {
+        let id_string = feed.feed_id.to_string();
+        let prior = existing_by_id
+            .get(id_string.as_str())
+            .or_else(|| existing_by_url.get(feed.feed_url.as_str()))
+            .copied();
+        let name = feed
+            .title
+            .clone()
+            .filter(|t| !t.is_empty())
+            .or_else(|| prior.and_then(|f| f.name.clone()));
+        built.insert(
+            feed.feed_id,
+            Feed {
+                id: id_string,
+                url: feed.feed_url.clone(),
+                name,
+                edited_name: None,
+                home_page_url: feed.site_url.clone(),
+            },
+        );
+    }
+    let server_ids: std::collections::HashSet<i64> = feeds.iter().map(|f| f.feed_id).collect();
+    // A feed whose category decode was lenient (absent): its placement
+    // is unchanged (upstream `feedIDsWithNoCategory`).
+    let uncategorized_ids: std::collections::HashSet<i64> = feeds
+        .iter()
+        .filter(|f| f.category.is_none())
+        .map(|f| f.feed_id)
+        .collect();
+
+    // Server-known folders (categories), in server order, matched by
+    // external id so a renamed category keeps its local folder.
+    let mut folders: Vec<Folder> = Vec::new();
+    for category in categories {
+        let external_id = category.category_id.to_string();
+        let prior = existing
+            .folders
+            .iter()
+            .find(|f| f.external_id.as_deref() == Some(external_id.as_str()));
+        let prior_feeds = prior.map(|f| f.feeds.clone()).unwrap_or_default();
+
+        let mut next: Vec<Feed> = Vec::new();
+        for feed in feeds
+            .iter()
+            .filter(|f| f.category.as_ref().map(|c| c.category_id) == Some(category.category_id))
+        {
+            if let Some(built_feed) = built.remove(&feed.feed_id) {
+                next.push(built_feed);
+            }
+        }
+        // Uncategorized feeds that previously lived here keep their
+        // placement (upstream `feedIDsWithNoCategory`).
+        for prior_feed in prior_feeds {
+            // Server id when the feed carries one (post-first-sync);
+            // a pre-reconcile local feed matches by URL instead.
+            let id = prior_feed.id.parse::<i64>().ok().or_else(|| {
+                feeds
+                    .iter()
+                    .find(|f| f.feed_url == prior_feed.url)
+                    .map(|f| f.feed_id)
+            });
+            let Some(id) = id else {
+                continue;
+            };
+            if uncategorized_ids.contains(&id)
+                && !next.iter().any(|f| f.id == id.to_string())
+                && let Some(built_feed) = built.remove(&id)
+            {
+                next.push(built_feed);
+            }
+        }
+        folders.push(Folder {
+            name: category.title.clone(),
+            external_id: Some(external_id),
+            feeds: next,
+        });
+    }
+
+    // Local-only folders (created here; no server category yet): keep
+    // them and their still-subscribed feeds, replaced with the built
+    // versions so renames propagate. Unlike the Inoreader reconcile,
+    // an empty local-only folder can never be adopted server-side by
+    // tagging — Miniflux categories are created explicitly (the
+    // create-folder path stamps the external id) — so it stays as-is.
+    for folder in &existing.folders {
+        if folder.external_id.is_some() {
+            continue;
+        }
+        if folders.iter().any(|f| f.name == folder.name) {
+            continue;
+        }
+        let kept: Vec<Feed> = folder
+            .feeds
+            .iter()
+            .filter_map(|f| {
+                f.id.parse::<i64>().ok().or_else(|| {
+                    feeds
+                        .iter()
+                        .find(|sf| sf.feed_url == f.url)
+                        .map(|sf| sf.feed_id)
+                })
+            })
+            .filter(|id| server_ids.contains(id))
+            .filter_map(|id| built.remove(&id))
+            .collect();
+        folders.push(Folder {
+            name: folder.name.clone(),
+            external_id: None,
+            feeds: kept,
+        });
+    }
+
+    // Whatever the folders didn't claim (uncategorized feeds with no
+    // prior placement) goes top-level, in server order.
+    let mut feed_order: Vec<i64> = feeds.iter().map(|f| f.feed_id).collect();
+    feed_order.sort_unstable();
+    let mut standalone_feeds: Vec<Feed> = Vec::new();
+    for id in feed_order {
+        if let Some(built_feed) = built.remove(&id) {
+            standalone_feeds.push(built_feed);
+        }
+    }
+
+    OpmlFile {
+        folders,
+        standalone_feeds,
+    }
 }
 
 /// Rebuild the OPML tree from the Inoreader subscription + tag lists,
@@ -321,6 +521,7 @@ pub fn sync_inoreader_account(
         {
             folders.push(Folder {
                 name: name.to_string(),
+                external_id: None,
                 feeds: Vec::new(),
             });
         }
@@ -583,11 +784,16 @@ fn is_feed(outline: &Outline) -> bool {
 
 fn parse_feed(outline: &Outline) -> Option<Feed> {
     let url = outline.xml_url.clone().filter(|s| !s.is_empty())?;
+    let id = outline
+        .feed_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| url.clone());
     Some(Feed {
-        id: url.clone(), // ID is the URL initially
+        id,
         url,
         name: outline.title.clone().or_else(|| outline.text.clone()),
-        edited_name: None,
+        edited_name: outline.edited_name.clone().filter(|s| !s.is_empty()),
         home_page_url: outline.html_url.clone().filter(|s| !s.is_empty()),
     })
 }
@@ -617,6 +823,9 @@ pub fn serialize_opml(opml_file: &OpmlFile) -> Result<String> {
                 type_: Some("rss".to_string()),
                 xml_url: Some(xml_safe(&f.url)),
                 html_url: f.home_page_url.as_ref().map(|u| xml_safe(u)),
+                external_id: None,
+                feed_id: (f.id != f.url).then(|| xml_safe(&f.id)),
+                edited_name: f.edited_name.as_ref().map(|n| xml_safe(n)),
                 outlines: Vec::new(),
             })
             .collect();
@@ -627,6 +836,9 @@ pub fn serialize_opml(opml_file: &OpmlFile) -> Result<String> {
             type_: None,
             xml_url: None,
             html_url: None,
+            external_id: folder.external_id.as_ref().map(|id| xml_safe(id)),
+            feed_id: None,
+            edited_name: None,
             outlines: folder_outlines,
         });
     }
@@ -638,6 +850,9 @@ pub fn serialize_opml(opml_file: &OpmlFile) -> Result<String> {
             type_: Some("rss".to_string()),
             xml_url: Some(xml_safe(&feed.url)),
             html_url: feed.home_page_url.as_ref().map(|u| xml_safe(u)),
+            external_id: None,
+            feed_id: (feed.id != feed.url).then(|| xml_safe(&feed.id)),
+            edited_name: feed.edited_name.as_ref().map(|n| xml_safe(n)),
             outlines: Vec::new(),
         });
     }
@@ -761,6 +976,9 @@ mod tests {
             type_: None,
             xml_url: None,
             html_url: None,
+            external_id: None,
+            feed_id: None,
+            edited_name: None,
             outlines: vec![
                 Outline {
                     text: None,
@@ -768,6 +986,9 @@ mod tests {
                     type_: Some("rss".into()),
                     xml_url: Some("https://a/feed".into()),
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: Vec::new(),
                 },
                 Outline {
@@ -776,6 +997,9 @@ mod tests {
                     type_: Some("rss".into()),
                     xml_url: Some("https://b/feed".into()),
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: Vec::new(),
                 },
             ],
@@ -800,6 +1024,9 @@ mod tests {
             type_: None,
             xml_url: None,
             html_url: None,
+            external_id: None,
+            feed_id: None,
+            edited_name: None,
             outlines: vec![
                 Outline {
                     text: None,
@@ -807,6 +1034,9 @@ mod tests {
                     type_: Some("rss".into()),
                     xml_url: Some("https://x/feed".into()),
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: Vec::new(),
                 },
                 Outline {
@@ -815,12 +1045,18 @@ mod tests {
                     type_: None,
                     xml_url: None,
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: vec![Outline {
                         text: None,
                         title: Some("Y".into()),
                         type_: Some("rss".into()),
                         xml_url: Some("https://y/feed".into()),
                         html_url: None,
+                        external_id: None,
+                        feed_id: None,
+                        edited_name: None,
                         outlines: Vec::new(),
                     }],
                 },
@@ -845,6 +1081,9 @@ mod tests {
             type_: None,
             xml_url: None,
             html_url: None,
+            external_id: None,
+            feed_id: None,
+            edited_name: None,
             outlines: vec![
                 Outline {
                     text: None,
@@ -852,6 +1091,9 @@ mod tests {
                     type_: Some("rss".into()),
                     xml_url: Some("https://x/feed".into()),
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: Vec::new(),
                 },
                 Outline {
@@ -860,6 +1102,9 @@ mod tests {
                     type_: Some("rss".into()),
                     xml_url: Some("https://x/feed".into()),
                     html_url: None,
+                    external_id: None,
+                    feed_id: None,
+                    edited_name: None,
                     outlines: Vec::new(),
                 },
             ],
@@ -877,6 +1122,7 @@ mod tests {
         let existing = OpmlFile {
             folders: vec![Folder {
                 name: "News".into(),
+                external_id: None,
                 feeds: vec![feed("https://a", "A")],
             }],
             standalone_feeds: vec![feed("https://x", "X")],
@@ -884,6 +1130,7 @@ mod tests {
         let incoming = OpmlFile {
             folders: vec![Folder {
                 name: "News".into(),
+                external_id: None,
                 feeds: vec![feed("https://a", "A-renamed"), feed("https://b", "B")],
             }],
             standalone_feeds: vec![feed("https://x", "X-renamed"), feed("https://y", "Y")],
@@ -915,6 +1162,7 @@ mod tests {
         let incoming = OpmlFile {
             folders: vec![Folder {
                 name: "New".into(),
+                external_id: None,
                 feeds: vec![feed("https://a", "A")],
             }],
             standalone_feeds: Vec::new(),
@@ -930,6 +1178,7 @@ mod tests {
         let file = OpmlFile {
             folders: vec![Folder {
                 name: "Tech & News".into(),
+                external_id: None,
                 feeds: vec![Feed {
                     id: "https://a".into(),
                     url: "https://a".into(),
@@ -974,6 +1223,7 @@ mod tests {
         let file = OpmlFile {
             folders: vec![Folder {
                 name: "f\u{2}lder".into(),
+                external_id: None,
                 feeds: vec![Feed {
                     id: "https://x".into(),
                     url: "https://x\u{3}/feed".into(),
@@ -1079,6 +1329,7 @@ mod tests {
         let existing = OpmlFile {
             folders: vec![Folder {
                 name: "New Folder".into(),
+                external_id: None,
                 feeds: vec![Feed {
                     id: "feed/1".into(),
                     url: "https://one/feed".into(),
@@ -1115,6 +1366,7 @@ mod tests {
         let existing = OpmlFile {
             folders: vec![Folder {
                 name: "Local".into(),
+                external_id: None,
                 feeds: vec![Feed {
                     id: "feed/1".into(),
                     url: "https://one/feed".into(),
@@ -1130,5 +1382,143 @@ mod tests {
         let local = out.folders.iter().find(|f| f.name == "Local").unwrap();
         assert!(local.feeds.is_empty());
         assert_eq!(out.standalone_feeds.len(), 1);
+    }
+
+    #[test]
+    fn sync_miniflux_renames_folder_by_external_id_and_moves_feeds() {
+        use crate::network::miniflux::{MinifluxCategory, MinifluxFeed};
+        let existing = OpmlFile {
+            standalone_feeds: Vec::new(),
+            folders: vec![Folder {
+                name: "Tech".into(),
+                external_id: Some("7".into()),
+                feeds: vec![feed("https://a.example/rss", "A")],
+            }],
+        };
+        // The category renamed server-side ("Tech" -> "Development");
+        // the feed moved into category 9.
+        let categories = vec![
+            MinifluxCategory {
+                category_id: 7,
+                title: "Development".into(),
+            },
+            MinifluxCategory {
+                category_id: 9,
+                title: "News".into(),
+            },
+        ];
+        let mk = |id: i64, url: &str, cat: i64| MinifluxFeed {
+            feed_id: id,
+            feed_url: url.to_string(),
+            site_url: None,
+            title: Some(format!("Feed {id}")),
+            category: Some(MinifluxCategory {
+                category_id: cat,
+                title: String::new(),
+            }),
+        };
+        let feeds = vec![
+            mk(310, "https://a.example/rss", 9),
+            mk(311, "https://b.example/rss", 7),
+        ];
+        let out = sync_miniflux_account(&existing, &categories, &feeds);
+        // The folder matched by external id 7 carries the rename.
+        let dev = out
+            .folders
+            .iter()
+            .find(|f| f.external_id.as_deref() == Some("7"))
+            .unwrap();
+        assert_eq!(dev.name, "Development");
+        assert_eq!(dev.feeds.len(), 1);
+        assert_eq!(dev.feeds[0].id, "311");
+        let news = out
+            .folders
+            .iter()
+            .find(|f| f.external_id.as_deref() == Some("9"))
+            .unwrap();
+        assert_eq!(news.feeds.len(), 1);
+        assert_eq!(news.feeds[0].id, "310");
+        assert!(out.standalone_feeds.is_empty());
+    }
+
+    #[test]
+    fn sync_miniflux_drops_unsubscribed_and_keeps_uncategorized_placement() {
+        use crate::network::miniflux::{MinifluxCategory, MinifluxFeed};
+        let existing = OpmlFile {
+            standalone_feeds: Vec::new(),
+            folders: vec![Folder {
+                name: "All".into(),
+                external_id: Some("1".into()),
+                feeds: vec![
+                    feed("https://a.example/rss", "A"),
+                    feed("https://gone.example/rss", "G"),
+                ],
+            }],
+        };
+        let categories = vec![MinifluxCategory {
+            category_id: 1,
+            title: "All".into(),
+        }];
+        // Feed A present but its category decode was lenient (absent);
+        // feed G is gone from the server.
+        let feeds = vec![MinifluxFeed {
+            feed_id: 310,
+            feed_url: "https://a.example/rss".into(),
+            site_url: None,
+            title: Some("A".into()),
+            category: None,
+        }];
+        let out = sync_miniflux_account(&existing, &categories, &feeds);
+        assert_eq!(out.folders.len(), 1);
+        // A keeps its placement; G is dropped.
+        assert_eq!(out.folders[0].feeds.len(), 1);
+        assert_eq!(out.folders[0].feeds[0].id, "310");
+    }
+
+    #[test]
+    fn sync_miniflux_keeps_a_local_only_folder_and_its_subscribed_feeds() {
+        use crate::network::miniflux::{MinifluxCategory, MinifluxFeed};
+        let existing = OpmlFile {
+            standalone_feeds: Vec::new(),
+            folders: vec![Folder {
+                name: "Local drafts".into(),
+                external_id: None,
+                feeds: vec![feed("https://a.example/rss", "A")],
+            }],
+        };
+        let categories = vec![MinifluxCategory {
+            category_id: 1,
+            title: "All".into(),
+        }];
+        let feeds = vec![MinifluxFeed {
+            feed_id: 310,
+            feed_url: "https://a.example/rss".into(),
+            site_url: None,
+            title: Some("A".into()),
+            category: Some(MinifluxCategory {
+                category_id: 1,
+                title: String::new(),
+            }),
+        }];
+        let out = sync_miniflux_account(&existing, &categories, &feeds);
+        assert_eq!(out.folders.len(), 2);
+        let local = out
+            .folders
+            .iter()
+            .find(|f| f.name == "Local drafts")
+            .unwrap();
+        assert_eq!(local.external_id, None);
+        // The feed's server home is category 1, so the local-only
+        // folder loses it (a feed has one category; the server wins).
+        assert_eq!(local.feeds.len(), 0);
+        assert_eq!(
+            out.folders
+                .iter()
+                .find(|f| f.external_id.as_deref() == Some("1"))
+                .unwrap()
+                .feeds
+                .len(),
+            1
+        );
     }
 }

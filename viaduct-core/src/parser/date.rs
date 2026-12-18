@@ -16,15 +16,16 @@ pub fn parse_date_bytes(bytes: &[u8]) -> Option<DateTime<Utc>> {
         return None;
     }
 
-    if looks_like_w3c_date(bytes)
-        && let Some(date) = parse_w3c_date(bytes)
-    {
-        return Some(date);
+    // Upstream's dispatcher returns the sniffed parser's result
+    // directly (nil included): a pubDate-shaped string that fails
+    // month/year validation stays nil rather than falling through to
+    // W3C, which would confidently misread it as January 1970
+    // (`46aa0e351`, #5469). The arrival-date fallback takes over.
+    if looks_like_w3c_date(bytes) {
+        return parse_w3c_date(bytes);
     }
-    if looks_like_pub_date(bytes)
-        && let Some(date) = parse_pub_date(bytes)
-    {
-        return Some(date);
+    if looks_like_pub_date(bytes) {
+        return parse_pub_date(bytes);
     }
 
     // Fallback: try W3C.
@@ -58,22 +59,49 @@ fn looks_like_w3c_date(slice: &[u8]) -> bool {
 
 // MARK: - PubDate (RFC 822 / 2822)
 
+/// Two-digit day cap for the month-first scan: a longer digit run after
+/// the month is a year, not a day (`Nov 2026 …`), and that string has
+/// no date here (upstream `ec7ea1713`'s `maxDayDigits` guard).
+const MAX_DAY_DIGITS: usize = 2;
+
 fn parse_pub_date(slice: &[u8]) -> Option<DateTime<Utc>> {
     let mut final_index = 0;
 
-    let mut day = next_numeric_value(slice, 0, 2, &mut final_index).unwrap_or(1);
-    if day < 1 {
-        day = 1;
-    }
+    // RFC 822 puts the day before the month (`Fri, 27 Nov 2026`), but
+    // some feeds put the month first (`Nov 25, 2026`,
+    // `Fri, Nov 27 2026 02:07:36 PM`) (NNW `46aa0e351`, #5469: those
+    // strings used to fall through to January 1970, dating every new
+    // article to the epoch and marking it read on arrival).
+    let (parsed_month, parsed_day) =
+        if let Some((leading_month, month_end)) = month_before_first_digit(slice) {
+            let month = leading_month;
+            let day = next_numeric_value(slice, month_end, 2, &mut final_index);
+            (Some(month), day)
+        } else {
+            let day = next_numeric_value(slice, 0, 2, &mut final_index);
+            let month = next_month_value(slice, final_index + 1, &mut final_index);
+            (month, day)
+        };
 
-    let month = next_month_value(slice, final_index + 1, &mut final_index).unwrap_or(1);
+    let parsed_year = next_numeric_value(slice, final_index + 1, 4, &mut final_index);
 
-    let mut year = next_numeric_value(slice, final_index + 1, 4, &mut final_index);
-    if let Some(y) = year
-        && y < 100
-    {
-        year = Some(y + 2000);
+    // A one- or two-digit number followed by `:` is the hour, so the
+    // year is missing (`Nov 27 14:07:36`, `25 Nov 10:00`).
+    let year_is_time = (parsed_year.unwrap_or(0)) < 100
+        && final_index + 1 < slice.len()
+        && slice[final_index + 1] == b':';
+
+    // Without a month or a year this isn't a date we understand.
+    // Returning None beats a confident wrong date such as January 1970:
+    // the caller's arrival-date fallback takes over.
+    let (Some(month), Some(mut year)) = (parsed_month, parsed_year.filter(|_| !year_is_time))
+    else {
+        return None;
+    };
+    if year < 100 {
+        year += 2000;
     }
+    let day = parsed_day.unwrap_or(1).max(1);
 
     let mut hour = next_numeric_value(slice, final_index + 1, 2, &mut final_index).unwrap_or(0);
     if hour < 0 {
@@ -93,14 +121,28 @@ fn parse_pub_date(slice: &[u8]) -> Option<DateTime<Utc>> {
     }
 
     current_index = final_index + 1;
-    let has_time_zone = current_index < slice.len() && slice[current_index] == b' ';
+    // AM/PM applies to the hour (upstream `parsedMeridiem`).
+    if let Some((is_pm, meridiem_end)) = parsed_meridiem(slice, current_index) {
+        if is_pm && hour < 12 {
+            hour += 12;
+        } else if !is_pm && hour == 12 {
+            hour = 0;
+        }
+        current_index = meridiem_end;
+    }
+
+    // The zone usually follows a space, but a numeric offset may be
+    // attached to the time (`00:00:00-0800`).
     let mut time_zone_offset = 0;
-    if has_time_zone {
-        time_zone_offset = parsed_time_zone_offset(slice, current_index);
+    if current_index < slice.len() {
+        let b = slice[current_index];
+        if b == b' ' || b == b'+' || b == b'-' {
+            time_zone_offset = parsed_time_zone_offset(slice, current_index);
+        }
     }
 
     date_with_components(
-        year.unwrap_or(1970),
+        year,
         month as u32,
         day as u32,
         hour as u32,
@@ -109,6 +151,113 @@ fn parse_pub_date(slice: &[u8]) -> Option<DateTime<Utc>> {
         0,
         time_zone_offset,
     )
+}
+
+/// If the last word before the first digit is a month name and the day
+/// is followed by the year (`Nov 25, 2026`, `Fri, Nov 27 2026`,
+/// `Nov 25th, 2026`), returns that month and the index just past the
+/// word (upstream `monthBeforeFirstDigit`).
+///
+/// Returns None for RFC 822 order (`Fri, 27 Nov 2026`), where a month
+/// name follows the day. That also covers words before the day that
+/// only look like a month, such as `mar` (Tuesday in French, Spanish,
+/// and Italian) in `mar, 01 dic 2026`.
+fn month_before_first_digit(slice: &[u8]) -> Option<(i32, usize)> {
+    let mut word_start: Option<usize> = None;
+    let mut word_end = 0usize;
+    let mut i = 0usize;
+    while i < slice.len() {
+        let b = slice[i];
+        if is_digit(b) {
+            break;
+        }
+        if is_alpha(b) {
+            if i == 0 || !is_alpha(slice[i - 1]) {
+                word_start = Some(i);
+            }
+            word_end = i + 1;
+        }
+        i += 1;
+    }
+    let day_start = i;
+    let month = word_start.and_then(|ws| {
+        if i < slice.len() {
+            month_of_word(slice, ws, word_end)
+        } else {
+            None
+        }
+    });
+    let month = month?;
+
+    // Skip the day, an ordinal suffix (`th`), and separators: the year
+    // must come next.
+    while i < slice.len() && is_digit(slice[i]) {
+        i += 1;
+    }
+    // The digit run between the month and the year is the day: longer
+    // than two digits means it was a year (`Nov 2026 10:00`), and that
+    // string has no date here (upstream `ec7ea1713`).
+    if i - day_start > MAX_DAY_DIGITS {
+        return None;
+    }
+    while i < slice.len() && is_alpha(slice[i]) {
+        i += 1;
+    }
+    while i < slice.len() && !is_alpha(slice[i]) && !is_digit(slice[i]) {
+        i += 1;
+    }
+    if i >= slice.len() || !is_digit(slice[i]) {
+        return None;
+    }
+
+    Some((month, word_end))
+}
+
+/// Month number (1-12) if the word in `start..<end` has at least three
+/// letters and starts with a month abbreviation (`Nov`, `November`);
+/// otherwise None (upstream `monthOfWord`).
+fn month_of_word(slice: &[u8], start: usize, end: usize) -> Option<i32> {
+    if end - start < 3 {
+        return None;
+    }
+    let mut packed: u64 = 0;
+    for j in 0..3 {
+        packed |= ((slice[start + j] | 0x20) as u64) << (j * 8);
+    }
+    for (index, month) in [
+        b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov",
+        b"dec",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if packed == pack_ascii(*month) {
+            return Some(index as i32 + 1);
+        }
+    }
+    None
+}
+
+/// Reads `AM` or `PM` (any case, optionally after spaces) at
+/// `starting_index`. Returns None if absent, or if the letters start a
+/// longer word such as the `AMT` time zone (upstream `parsedMeridiem`).
+fn parsed_meridiem(slice: &[u8], starting_index: usize) -> Option<(bool, usize)> {
+    let mut i = starting_index;
+    while i < slice.len() && slice[i] == b' ' {
+        i += 1;
+    }
+    if i + 1 >= slice.len() || slice[i + 1] | 0x20 != b'm' {
+        return None;
+    }
+    let first = slice[i] | 0x20;
+    if first != b'a' && first != b'p' {
+        return None;
+    }
+    let end_index = i + 2;
+    if end_index < slice.len() && is_alpha(slice[end_index]) {
+        return None;
+    }
+    Some((first == b'p', end_index))
 }
 
 // MARK: - W3C / ISO 8601
@@ -300,6 +449,32 @@ fn next_month_value(slice: &[u8], starting_index: usize, final_index: &mut usize
 // MARK: - Time zones
 
 fn parsed_time_zone_offset(slice: &[u8], starting_index: usize) -> i32 {
+    // `GMT`/`UTC` followed by a numeric offset (`GMT-0800`, JavaScript
+    // date strings) reads the offset (NNW `f07651132`); bare GMT/UTC is
+    // still zero. The pre-check leaves the mixed alpha/digit packing
+    // below untouched, so every other zone keeps its exact current
+    // behavior.
+    let mut probe = starting_index;
+    while probe < slice.len() && (slice[probe] == b' ' || slice[probe] == b':') {
+        probe += 1;
+    }
+    let word_start = probe;
+    while probe < slice.len() && is_alpha(slice[probe]) {
+        probe += 1;
+    }
+    if probe > word_start {
+        let packed = pack_ascii(&slice[word_start..probe]);
+        if packed == pack_ascii(b"gmt") || packed == pack_ascii(b"utc") {
+            while probe < slice.len() && (slice[probe] == b' ' || slice[probe] == b':') {
+                probe += 1;
+            }
+            if probe < slice.len() && (slice[probe] == b'+' || slice[probe] == b'-') {
+                return parse_numeric_time_zone_offset(slice, probe);
+            }
+            return 0;
+        }
+    }
+
     let mut packed: u64 = 0;
     let mut chars_read = 0;
     let mut has_alpha = false;
@@ -340,6 +515,31 @@ fn parsed_time_zone_offset(slice: &[u8], starting_index: usize) -> i32 {
         return time_zone_offsets(packed).unwrap_or(0);
     }
 
+    offset_for_signed_numeric_offset(packed, chars_read)
+}
+
+/// Packs the signed numeric offset starting at `starting_index`
+/// (`-0800`, `+5:00`, skipping spaces and colons, five bytes max) and
+/// returns its seconds. Upstream `parseNumericTimeZoneOffset`'s helper
+/// for the `GMT-0800` shape.
+fn parse_numeric_time_zone_offset(slice: &[u8], starting_index: usize) -> i32 {
+    let mut packed: u64 = 0;
+    let mut chars_read = 0usize;
+    let mut i = starting_index;
+    while i < slice.len() && chars_read < 5 {
+        let b = slice[i];
+        if b == b':' || b == b' ' {
+            i += 1;
+            continue;
+        }
+        if is_digit(b) || b == b'+' || b == b'-' {
+            packed |= ((b | 0x20) as u64) << (chars_read * 8);
+            chars_read += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
     offset_for_signed_numeric_offset(packed, chars_read)
 }
 
@@ -515,5 +715,237 @@ mod tests {
     fn test_parse_pubdate() {
         let parsed = parse_date("Fri, 28 May 2010 21:03:38 GMT").unwrap();
         assert_eq!(parsed.to_rfc3339(), "2010-05-28T21:03:38+00:00");
+    }
+
+    /// Port of upstream's `pubDateMonthBeforeDay` tests (`46aa0e351`,
+    /// #5469): month-first pubDates with AM/PM and attached offsets.
+    #[test]
+    fn pub_date_month_first_forms() {
+        // CrowdStrike Blog: month first, offset attached to the time.
+        assert_eq!(
+            parse_date("Nov 25, 2026 00:00:00-0800")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-25T08:00:00+00:00"
+        );
+        // NBC New York: weekday, month first, 12-hour time, no zone.
+        assert_eq!(
+            parse_date("Fri, Nov 27 2026 02:07:36 PM")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T14:07:36+00:00"
+        );
+        // Aero-News Network: comma attached to the year, AM/PM attached.
+        assert_eq!(
+            parse_date("Wed, Oct 07,2026 08:06:32PM")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-10-07T20:06:32+00:00"
+        );
+        assert_eq!(
+            parse_date("Nov 25, 2026").unwrap().to_rfc3339(),
+            "2026-11-25T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("November 25, 2026 10:30 AM EST")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-25T15:30:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Nov 25th, 2026").unwrap().to_rfc3339(),
+            "2026-11-25T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Friday, November 27, 2026 2:07 PM")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T14:07:00+00:00"
+        );
+        assert_eq!(
+            parse_date("\n  Fri, Nov 27 2026 02:07:36 PM\n")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T14:07:36+00:00"
+        );
+    }
+
+    #[test]
+    fn pub_date_attached_offsets() {
+        let expected = "2026-11-25T08:00:00+00:00";
+        assert_eq!(
+            parse_date("Nov 25, 2026 00:00:00-0800")
+                .unwrap()
+                .to_rfc3339(),
+            expected
+        );
+        assert_eq!(
+            parse_date("Nov 25, 2026 00:00:00-08:00")
+                .unwrap()
+                .to_rfc3339(),
+            expected
+        );
+        assert_eq!(
+            parse_date("Nov 25, 2026 00:00-0800").unwrap().to_rfc3339(),
+            expected
+        );
+        assert_eq!(
+            parse_date("Nov 25, 2026 12:00:00 AM-0800")
+                .unwrap()
+                .to_rfc3339(),
+            expected
+        );
+        assert_eq!(
+            parse_date("25 Nov 2026 10:00:00+0200")
+                .unwrap()
+                .to_rfc3339(),
+            expected
+        );
+    }
+
+    /// Port of upstream's `weekdayThatLooksLikeMonthStaysDayFirst`:
+    /// `mar` (Tuesday in French, Spanish, Italian) is not March, and an
+    /// RFC 822 comment naming a month doesn't override the real one.
+    #[test]
+    fn weekday_that_looks_like_month_stays_day_first() {
+        assert_eq!(
+            parse_date("mar, 24 nov 2026 10:00:00 +0100")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-24T09:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Mar, 13 Jan 2026 10:00:00 GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-01-13T10:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("mardi 24 novembre 2026").unwrap().to_rfc3339(),
+            "2026-11-24T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("mar, 01 dic 2026 10:00:00 GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-01T10:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("mar, 03 f\u{e9}vr. 2026 10:00:00 GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-02-03T10:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Fri, (March) 27 Nov 2026 10:00:00 GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T10:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn pub_date_twelve_hour_clock() {
+        assert_eq!(
+            parse_date("27 Nov 2026 12:00:00 AM GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T00:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("27 Nov 2026 12:00:00 PM GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T12:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("27 Nov 2026 12:30 am").unwrap().to_rfc3339(),
+            "2026-11-27T00:30:00+00:00"
+        );
+        assert_eq!(
+            parse_date("27 Nov 2026 11:59:59 PM").unwrap().to_rfc3339(),
+            "2026-11-27T23:59:59+00:00"
+        );
+        assert_eq!(
+            parse_date("27 Nov 2026 01:15:00 pm +0100")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T12:15:00+00:00"
+        );
+        // Already a 24-hour time: PM doesn't add another 12 hours.
+        assert_eq!(
+            parse_date("27 Nov 2026 14:07:36 PM").unwrap().to_rfc3339(),
+            "2026-11-27T14:07:36+00:00"
+        );
+    }
+
+    /// Port of upstream's `timeZoneStartingWithAMIsNotMeridiem`: AMT
+    /// (UTC+4) and AMST (UTC+5) must not be read as "AM".
+    #[test]
+    fn time_zone_starting_with_am_is_not_meridiem() {
+        assert_eq!(
+            parse_date("27 Nov 2026 10:00:00 AMT").unwrap().to_rfc3339(),
+            "2026-11-27T06:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("27 Nov 2026 10:00:00 AMST")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-27T05:00:00+00:00"
+        );
+    }
+
+    /// Port of upstream's `pubDateWithoutYearReturnsNil` +
+    /// `fourDigitYearFollowedByColon` + `garbageInputReturnsNil`:
+    /// monthless or yearless strings return None so the arrival-date
+    /// fallback takes over, instead of a confident January 1970.
+    #[test]
+    fn pub_date_without_year_or_month_returns_none() {
+        assert_eq!(parse_date("27 Nov"), None);
+        assert_eq!(parse_date("Nov 25"), None);
+        assert_eq!(parse_date("Fri, Nov 27"), None);
+        // The hour isn't taken as a two-digit year.
+        assert_eq!(parse_date("Nov 27 12:00:00 GMT"), None);
+        assert_eq!(parse_date("Nov 25 10:00 AM"), None);
+        assert_eq!(parse_date("25 Nov 10:00"), None);
+        assert_eq!(parse_date("Fri Nov 27 14:07:36 PST 2026"), None);
+        assert_eq!(parse_date("Fri, Nov 2026"), None);
+        // A four-digit number before `:` is still the year.
+        assert_eq!(
+            parse_date("28 May 2010:21:03:38 GMT").unwrap().to_rfc3339(),
+            "2010-05-28T21:03:38+00:00"
+        );
+        // No month or year at all: None, not epoch (#5469).
+        assert_eq!(parse_date("the quick brown fox jumped over"), None);
+    }
+
+    /// NNW `f07651132`: a numeric offset after GMT/UTC reads
+    /// (`GMT-0800`, JavaScript date strings); bare GMT/UTC stays zero.
+    #[test]
+    fn gmt_and_utc_read_attached_numeric_offsets() {
+        assert_eq!(
+            parse_date("Mon, 01 Dec 2026 00:00:00 GMT-0800")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-01T08:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Mon, 01 Dec 2026 00:00:00 GMT+0530")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-30T18:30:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Mon, 01 Dec 2026 00:00:00 UTC+0200")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-11-30T22:00:00+00:00"
+        );
+        assert_eq!(
+            parse_date("Mon, 01 Dec 2026 00:00:00 GMT")
+                .unwrap()
+                .to_rfc3339(),
+            "2026-12-01T00:00:00+00:00"
+        );
     }
 }
