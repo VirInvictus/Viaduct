@@ -108,6 +108,7 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     register(window, "import-opml", |w| w.act_import_opml());
     register(window, "export-opml", |w| w.act_export_opml());
     register(window, "about", |w| w.act_about());
+    register(window, "quit", |w| w.act_quit());
 
     if crate::is_debug_mode() {
         // Debug
@@ -172,6 +173,7 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     app.set_accels_for_action("win.focus-article", &["F6"]);
     app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question"]);
+    app.set_accels_for_action("win.quit", &["<Ctrl>q"]);
 }
 
 fn register<F>(window: &ViaductWindow, name: &str, body: F)

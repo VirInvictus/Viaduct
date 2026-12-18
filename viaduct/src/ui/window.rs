@@ -2071,6 +2071,22 @@ impl ViaductWindow {
         }
         sidebar.set_visible(show);
     }
+    /// Quit the app, even with "Keep running in background" on. Quit used
+    /// to live only in the tray menu, so without a tray host (stock GNOME)
+    /// a backgrounded viaduct could only be killed. Same path as the tray's
+    /// Quit: `Application::quit` skips the hide-on-close branch.
+    pub(crate) fn act_quit(&self) {
+        crate::tray::stop_service();
+        let imp = self.imp();
+        imp.sidebar_view.get().unparent_popovers();
+        if let Some(popover) = imp.timeline_popover.get() {
+            popover.unparent();
+        }
+        if let Some(app) = self.application() {
+            app.quit();
+        }
+    }
+
     pub(crate) fn act_shortcuts(&self) {
         let builder = gtk::Builder::from_string(include_str!("shortcuts.ui"));
         let Some(shortcuts_window) = builder.object::<gtk::ShortcutsWindow>("shortcuts_window")

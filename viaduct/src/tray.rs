@@ -431,7 +431,7 @@ Type=Fixed
     Some(base.to_string_lossy().into_owned())
 }
 
-fn stop_service() {
+pub(crate) fn stop_service() {
     TRAY_HANDLE.with(|cell| {
         if let Some(handle) = cell.borrow_mut().take() {
             handle.shutdown();
