@@ -673,14 +673,23 @@ impl ArticlePaneView {
             let Some(url) = url else { return };
             let weak = self.downgrade();
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let requested = url.clone();
             crate::spawn_on_runtime(async move {
                 let result = crate::ui::reader_view::extract(&url, raw.as_deref()).await;
                 let _ = tx.send(result);
             });
+            // The extraction can outlive the article: pressing j while it
+            // runs selects another one. Its result belongs only to the
+            // article it was started for.
+            let still_showing = move |view: &Self| {
+                view.imp().display.borrow().article_url.as_deref() == Some(requested.as_str())
+            };
             glib::spawn_future_local(async move {
                 match rx.await {
                     Ok(Ok(extracted)) => {
-                        if let Some(view) = weak.upgrade() {
+                        if let Some(view) = weak.upgrade()
+                            && still_showing(&view)
+                        {
                             view.imp().display.borrow_mut().extracted_html = Some(extracted);
                             if view.imp().reader_btn.is_active() {
                                 view.render_article_body();
@@ -689,7 +698,9 @@ impl ArticlePaneView {
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(?e, "reader view extraction failed");
-                        if let Some(view) = weak.upgrade() {
+                        if let Some(view) = weak.upgrade()
+                            && still_showing(&view)
+                        {
                             view.imp().reader_btn.set_active(false);
                         }
                     }

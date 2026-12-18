@@ -877,8 +877,19 @@ impl ViaductWindow {
             // and kicks off the readability extraction).
             let account = account_for_article.clone();
             let window_weak = window_weak_for_article.clone();
+            let requested_id = article.article_id.clone();
             glib::spawn_future_local(async move {
                 let settings = account.fetch_feed_settings(feed_id).await.ok().flatten();
+                // Applied only if this article is still the one showing:
+                // pressing j during the lookup used to give the next
+                // article this feed's Reader View default and icon.
+                let still_selected = window_weak
+                    .upgrade()
+                    .and_then(|w| w.selected_article())
+                    .is_some_and(|(_, a)| a.article_id == requested_id);
+                if !still_selected {
+                    return;
+                }
                 let auto = settings
                     .as_ref()
                     .map(|s| s.reader_view_always_enabled)
