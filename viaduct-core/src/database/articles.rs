@@ -1399,8 +1399,11 @@ fn search(conn: &mut Connection, query: &str) -> Result<Vec<Article>> {
     Ok(articles)
 }
 
-/// Search + FTS5 `snippet()` fragment. Optional `feed_filter` restricts matches
-/// to a single feed (used by the "this feed" scope toggle in the UI).
+/// Search + FTS5 `snippet()` fragment, best 1,000 matches (the timeline's
+/// own cap, `TIMELINE_FETCH_LIMIT`). Unlimited, the first typed letter
+/// (a prefix query) loaded nearly every article, bodies included.
+/// Optional `feed_filter` restricts matches to a single feed (used by the
+/// "this feed" scope toggle in the UI).
 ///
 /// Column index `-1` lets FTS5 pick the best-matching column (title or body);
 /// empty start/end markers mean the snippet is plain text suitable for a
@@ -1415,13 +1418,15 @@ fn search_with_snippets(
          FROM search
          INNER JOIN articles a ON a.article_id = search.article_id
          WHERE search MATCH ?1 AND a.feed_id = ?2
-         ORDER BY rank"
+         ORDER BY rank
+         LIMIT 1000"
     } else {
         "SELECT a.*, snippet(search, -1, '', '', '…', 10) AS snip
          FROM search
          INNER JOIN articles a ON a.article_id = search.article_id
          WHERE search MATCH ?1
-         ORDER BY rank"
+         ORDER BY rank
+         LIMIT 1000"
     };
 
     let mut stmt = conn.prepare(sql)?;

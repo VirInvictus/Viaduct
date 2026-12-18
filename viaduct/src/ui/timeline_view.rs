@@ -198,7 +198,7 @@ impl TimelineView {
                     view.clear();
                     return;
                 }
-                let fts_query = format!("{}*", escape_fts5(&query));
+                let fts_query = fts5_prefix_query(&query);
                 let feed_filter = if view.imp().scope_toggle.is_active() {
                     view.imp().selected_feed_id.borrow().clone()
                 } else {
@@ -380,6 +380,18 @@ impl TimelineView {
     }
 }
 
+/// The FTS5 query for what the user typed: every word must match, each as
+/// a prefix (`rust gtk` finds articles containing both, in any order). The
+/// whole input used to become one quoted phrase, so several words only
+/// matched when they appeared side by side.
+fn fts5_prefix_query(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|word| format!("{}*", escape_fts5(word)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Escape FTS5 special characters so user input is treated as a literal
 /// token. FTS5 reserves `"` for phrase quoting and treats unbalanced
 /// quotes as a syntax error; wrapping the term in double quotes after
@@ -392,6 +404,13 @@ fn escape_fts5(term: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts5_prefix_query_matches_every_word() {
+        assert_eq!(fts5_prefix_query("rust"), "\"rust\"*");
+        assert_eq!(fts5_prefix_query("  rust   gtk "), "\"rust\"* \"gtk\"*");
+        assert_eq!(fts5_prefix_query("a\"b c"), "\"a\"\"b\"* \"c\"*");
+    }
 
     #[test]
     fn escape_fts5_wraps_and_doubles_quotes() {
