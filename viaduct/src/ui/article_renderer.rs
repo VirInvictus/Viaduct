@@ -470,7 +470,7 @@ pub const TRANSPARENT_AVATAR_SRC: &str =
 /// `0eacfe05c`, `preparedForOpeningInBrowser`): only http, https, and
 /// mailto leave the app. `file://` and arbitrary custom-scheme links in
 /// feed HTML have no business reaching xdg-open's handler table.
-fn is_openable_url(uri: &str) -> bool {
+pub(crate) fn is_openable_url(uri: &str) -> bool {
     let Some((scheme, _)) = uri.split_once(':') else {
         return false;
     };

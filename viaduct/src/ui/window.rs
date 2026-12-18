@@ -1313,6 +1313,13 @@ impl ViaductWindow {
         let Some(url) = article.external_url.or(article.url) else {
             return;
         };
+        // Same scheme gate as a link clicked in the article body: a feed
+        // can set an item's link to file:// or a custom scheme.
+        if !crate::ui::article_renderer::is_openable_url(&url) {
+            tracing::warn!(%url, "refusing to open a non-web article link");
+            self.show_toast("This article's link can't be opened");
+            return;
+        }
         if let Err(e) = gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>) {
             tracing::warn!(%url, ?e, "failed to launch default browser");
         }
@@ -1994,6 +2001,11 @@ impl ViaductWindow {
         let Some(att) = article.attachments.first() else {
             return;
         };
+        if !crate::ui::article_renderer::is_openable_url(&att.url) {
+            tracing::warn!(url = %att.url, "refusing to open a non-web enclosure");
+            self.show_toast("This enclosure's link can't be opened");
+            return;
+        }
         if let Err(e) =
             gio::AppInfo::launch_default_for_uri(&att.url, None::<&gio::AppLaunchContext>)
         {
