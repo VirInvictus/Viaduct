@@ -289,19 +289,23 @@ impl Account {
             sync_intent_rows(statuses.clone(), &previous)
         };
 
+        // Queue the intent before applying the status. The two live in
+        // different databases behind different workers, so a crash can land
+        // between them. Applied-but-not-queued let the next sync's reconcile
+        // revert the change; queued-but-not-applied sends it to the server,
+        // and the reconcile then brings it back locally.
+        if !intent.is_empty() {
+            tracing::debug!(count = intent.len(), "queueing status changes for sync");
+            self.insert_sync_statuses(intent).await?;
+        }
+
         let (tx, rx) = oneshot::channel();
         self.db_tx
             .send(DbOp::Articles(ArticlesDbOp::UpsertStatuses(statuses, tx)))
             .await
             .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
         rx.await
-            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))?;
-
-        if intent.is_empty() {
-            return Ok(());
-        }
-        tracing::debug!(count = intent.len(), "queueing status changes for sync");
-        self.insert_sync_statuses(intent).await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
     }
 
     /// Set the read flag on `ids` without touching their stars, and return
