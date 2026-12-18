@@ -601,6 +601,12 @@ impl ArticlePaneView {
         // `extractedArticle == nil` gate; `from_raw` is that gate).
         let title_in_content =
             from_raw && article_renderer::content_includes_title(state.feed_url.as_deref());
+        // The header shows the reader's local time, like the timeline's
+        // relative dates; formatting the stored UTC value directly put a
+        // 7:00 AM post in UTC-5 at "12:00 PM".
+        let published = state
+            .date_published
+            .map(|d| d.with_timezone(&chrono::Local));
         let subs = article_renderer::ArticleSubstitutions {
             // NNW sanitizedTitle port (v3.2.0): the harmless inline
             // subset (<em>, <b>, <abbr>…) renders as markup instead of
@@ -622,40 +628,31 @@ impl ArticlePaneView {
             },
             feed_link_title: article_renderer::escape_html(&state.feed_link_title),
             byline: article_renderer::escape_html(&state.byline),
-            datetime_long: state
-                .date_published
+            datetime_long: published
                 .map(|d| d.format("%A, %B %e, %Y at %l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            datetime_medium: state
-                .date_published
+            datetime_medium: published
                 .map(|d| d.format("%b %e, %Y at %l:%M %p").to_string())
                 .unwrap_or_default(),
-            datetime_short: state
-                .date_published
+            datetime_short: published
                 .map(|d| d.format("%-m/%-d/%y, %l:%M %p").to_string())
                 .unwrap_or_default(),
-            date_long: state
-                .date_published
+            date_long: published
                 .map(|d| d.format("%A, %B %e, %Y").to_string())
                 .unwrap_or_default(),
-            date_medium: state
-                .date_published
+            date_medium: published
                 .map(|d| d.format("%b %e, %Y").to_string())
                 .unwrap_or_default(),
-            date_short: state
-                .date_published
+            date_short: published
                 .map(|d| d.format("%-m/%-d/%y").to_string())
                 .unwrap_or_default(),
-            time_long: state
-                .date_published
+            time_long: published
                 .map(|d| d.format("%l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            time_medium: state
-                .date_published
+            time_medium: published
                 .map(|d| d.format("%l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            time_short: state
-                .date_published
+            time_short: published
                 .map(|d| d.format("%l:%M %p").to_string())
                 .unwrap_or_default(),
             external_link: String::new(),
