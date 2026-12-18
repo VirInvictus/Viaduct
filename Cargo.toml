@@ -12,7 +12,10 @@ authors = ["Brandon LaRocque"]
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.32", features = ["bundled", "time", "url"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "gzip", "brotli"] }
+# default-features off: reqwest's default `default-tls` pulls in native-tls,
+# i.e. OpenSSL, even though every client uses rustls. `charset` and `http2`
+# are the remaining defaults, kept.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "charset", "http2"] }
 # escape-html buys the full HTML5 named-entity table, our stand-in for NNW's
 # RSParser XMLEntities. Without it unescape() resolves only the five predefined
 # XML entities and returns Err on anything else, and the parser's
@@ -31,7 +34,10 @@ url = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
 md-5 = "0.10"
 lru = "0.17.0"
-readability = "0.3.0"
+# default-features off: the default `reqwest` feature (reqwest 0.11 with
+# blocking + native-tls/OpenSSL) only backs `extractor::scrape`, which we
+# don't use; `extractor::extract` works on the HTML we already fetched.
+readability = { version = "0.3.0", default-features = false }
 oo7 = "0.6.0"
 ashpd = "0.10"
 gtk = { version = "0.11", package = "gtk4", features = ["v4_16"] }
