@@ -16,7 +16,7 @@ use crate::error::{DatabaseError, Result, ViaductError};
 use crate::models::{
     Article, ArticleChanges, ArticleStatus, Feed, FeedSettings, Folder, ParsedItem,
 };
-use crate::paths::opml_path;
+use crate::paths::{AccountKind, account_opml_path, opml_path};
 
 use crate::database::delegate::{AccountDelegate, LocalAccountDelegate};
 use crate::database::sync::SyncDbOp;
@@ -46,6 +46,8 @@ pub struct Account {
     /// writer's 500 ms debounce, so of two quick changes only the later
     /// one reached the file (both reported success).
     opml: tokio::sync::Mutex<Option<OpmlFile>>,
+    /// This account's subscription file (see `paths::account_opml_path`).
+    opml_path: std::path::PathBuf,
     delegate: Arc<dyn AccountDelegate>,
 }
 
@@ -110,7 +112,14 @@ impl Account {
         sync_tx: mpsc::Sender<SyncDbOp>,
         delegate: Arc<dyn AccountDelegate>,
     ) -> Result<Self> {
-        let opml_file_path = opml_path()?;
+        let kind = if delegate.is_local() {
+            AccountKind::Local
+        } else if delegate.is_miniflux() {
+            AccountKind::Miniflux
+        } else {
+            AccountKind::Inoreader
+        };
+        let opml_file_path = account_opml_path(kind)?;
         let opml_writer = OpmlWriter::spawn(opml_file_path.clone());
 
         let account = Self {
@@ -119,8 +128,10 @@ impl Account {
             sync_tx,
             opml_writer,
             opml: tokio::sync::Mutex::new(None),
+            opml_path: opml_file_path,
             delegate,
         };
+        account.adopt_shared_opml(kind).await;
 
         // Port of NNW `Account.init` startup cleanup chain
         // (`Account.swift:335-340`): prune settings for unsubscribed feeds,
@@ -139,7 +150,49 @@ impl Account {
     /// is still pending.
     pub async fn load_opml(&self) -> Result<OpmlFile> {
         let mut cached = self.opml.lock().await;
-        Ok(Self::cached_opml(&mut cached).await?.clone())
+        Ok(Self::cached_opml(&mut cached, &self.opml_path)
+            .await?
+            .clone())
+    }
+
+    /// One-time move to per-account subscription files. Before them every
+    /// account shared `local.opml`; a sync account that has already synced
+    /// with that file starts from a copy of it, so its folders, edited
+    /// names and conditional-GET markers stay consistent. A sync account
+    /// that never synced starts empty and fills from the server, leaving
+    /// the local account's `local.opml` untouched.
+    async fn adopt_shared_opml(&self, kind: AccountKind) {
+        if kind == AccountKind::Local || self.opml_path.exists() {
+            return;
+        }
+        let Ok(shared) = opml_path() else {
+            return;
+        };
+        if !shared.exists() {
+            return;
+        }
+        let synced_before = match kind {
+            AccountKind::Miniflux => {
+                matches!(
+                    self.db_info_get("miniflux-last-article-fetch").await,
+                    Ok(Some(_))
+                )
+            }
+            AccountKind::Inoreader => {
+                let mut any = false;
+                for key in [
+                    "sync-cget-subscriptions-etag",
+                    "sync-cget-subscriptions-last-modified",
+                ] {
+                    any |= matches!(self.db_info_get(key).await, Ok(Some(v)) if !v.is_empty());
+                }
+                any
+            }
+            AccountKind::Local => false,
+        };
+        if synced_before && let Err(e) = tokio::fs::copy(&shared, &self.opml_path).await {
+            tracing::warn!(?e, "could not copy local.opml for the sync account");
+        }
     }
 
     /// Replace the whole subscription list. Prefer [`Account::update_opml`]
@@ -161,7 +214,7 @@ impl Account {
     pub async fn update_opml<R>(&self, edit: impl FnOnce(&mut OpmlFile) -> (bool, R)) -> Result<R> {
         let (pending, value) = {
             let mut cached = self.opml.lock().await;
-            let opml = Self::cached_opml(&mut cached).await?;
+            let opml = Self::cached_opml(&mut cached, &self.opml_path).await?;
             let (changed, value) = edit(opml);
             if !changed {
                 return Ok(value);
@@ -173,9 +226,11 @@ impl Account {
         Ok(value)
     }
 
-    async fn cached_opml(cached: &mut Option<OpmlFile>) -> Result<&mut OpmlFile> {
+    async fn cached_opml<'a>(
+        cached: &'a mut Option<OpmlFile>,
+        path: &Path,
+    ) -> Result<&'a mut OpmlFile> {
         if cached.is_none() {
-            let path = opml_path()?;
             let file = if path.exists() {
                 let xml = tokio::fs::read_to_string(&path).await?;
                 crate::database::opml::parse_opml(&xml)?
