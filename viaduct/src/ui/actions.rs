@@ -252,6 +252,15 @@ fn register_stateful_timeline_sort(window: &ViaductWindow) {
     window.add_action(&action);
 }
 
+/// `win.show-read`'s initial state: a plain boolean (`b`), true when
+/// there is no setting. An `Option<bool>` turned straight into a variant
+/// is a maybe-boolean (`mb`): every later `true`/`false` then fails
+/// GLib's type check, so the toggle never flips and menus show no check
+/// mark.
+fn show_read_state(setting: Option<bool>) -> glib::Variant {
+    setting.unwrap_or(true).to_variant()
+}
+
 /// The `win.show-read` stateful boolean backing the timeline menu's
 /// "Show read articles" check item (the NNW readFilter toggle, the
 /// Mac `readFilteredButton`). Default true = today's behavior (read
@@ -260,9 +269,10 @@ fn register_stateful_timeline_sort(window: &ViaductWindow) {
 /// fetch (`current_show_read()`), so a flip + reload-current-timeline
 /// applies immediately; external dconf flips sync the check mark back.
 fn register_stateful_show_read(window: &ViaductWindow) {
-    let initial: glib::Variant = crate::preferences::settings()
-        .map(|s| s.boolean(crate::preferences::keys::TIMELINE_SHOW_READ))
-        .to_variant();
+    let initial = show_read_state(
+        crate::preferences::settings()
+            .map(|s| s.boolean(crate::preferences::keys::TIMELINE_SHOW_READ)),
+    );
 
     let action = gio::SimpleAction::new_stateful("show-read", None, &initial);
 
@@ -305,4 +315,28 @@ fn register_stateful_show_read(window: &ViaductWindow) {
     }
 
     window.add_action(&action);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The show-read action takes boolean changes, as its toggles and
+    /// menu check item send them.
+    #[test]
+    fn show_read_flips_as_a_boolean() {
+        for setting in [None, Some(true), Some(false)] {
+            let initial = show_read_state(setting);
+            assert_eq!(initial.type_(), glib::VariantTy::BOOLEAN);
+            let action = gio::SimpleAction::new_stateful("show-read", None, &initial);
+            let flipped = !setting.unwrap_or(true);
+            action.connect_change_state(|action, value| {
+                if let Some(value) = value {
+                    action.set_state(value);
+                }
+            });
+            action.change_state(&flipped.to_variant());
+            assert_eq!(action.state().and_then(|v| v.get::<bool>()), Some(flipped));
+        }
+    }
 }
