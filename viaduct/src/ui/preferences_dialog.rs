@@ -408,7 +408,10 @@ fn font_row(
 fn notifications_row(settings: &gio::Settings) -> gtk::ListBoxRow {
     let (row, switch) = rows::switch_row(
         "New article notifications",
-        Some("Show a desktop notification after each refresh that fetches new articles."),
+        Some(
+            "Show a desktop notification when a feed gets new articles. Turn it on for each \
+             feed in its Feed Settings.",
+        ),
     );
     settings
         .bind(keys::NOTIFICATIONS_ON_REFRESH, &switch, "active")

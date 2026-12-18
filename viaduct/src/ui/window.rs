@@ -1903,7 +1903,10 @@ impl ViaductWindow {
         let group = crate::ui::rows::group(None, None);
         let (notif_row, notif_switch) = crate::ui::rows::switch_row(
             "New article notifications",
-            Some("Show a desktop notification when this feed has new articles."),
+            Some(
+                "Show a desktop notification when this feed has new articles. Needs New \
+                 article notifications on in Preferences.",
+            ),
         );
         let (reader_row, reader_switch) = crate::ui::rows::switch_row(
             "Always use Reader View",
