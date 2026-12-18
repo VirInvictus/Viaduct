@@ -964,7 +964,6 @@ impl ViaductWindow {
         let share_submenu = gio::Menu::new();
         share_submenu.append(Some("Copy URL with Title"), Some("win.copy-title-and-url"));
         share_submenu.append(Some("Email Link…"), Some("win.share-email"));
-        share_submenu.append(Some("Save to Pocket"), Some("win.share-pocket"));
         share_submenu.append(Some("Save to Instapaper"), Some("win.share-instapaper"));
         timeline_menu.append_submenu(Some("Send to"), &share_submenu);
 
@@ -1366,18 +1365,9 @@ impl ViaductWindow {
         }
     }
 
-    /// v2.6.25 — hand the article URL to Pocket's web "save" intent.
-    /// Pocket's `https://getpocket.com/edit?url=…` redirects to login
-    /// if needed; afterward the article ends up in their reading list.
-    pub(crate) fn act_share_pocket(&self) {
-        self.share_to(
-            "https://getpocket.com/edit?url=",
-            "This article has no URL to send to Pocket.",
-            "Couldn't open Pocket.",
-        );
-    }
-
-    /// v2.6.25 — same shape as Pocket but pointed at Instapaper.
+    /// v2.6.25 — hand the article URL to Instapaper's web "save" intent.
+    /// (A Pocket entry beside it was removed: Pocket shut down in July
+    /// 2025.)
     pub(crate) fn act_share_instapaper(&self) {
         self.share_to(
             "https://www.instapaper.com/edit?url=",

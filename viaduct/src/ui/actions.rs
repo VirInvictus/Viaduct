@@ -70,7 +70,6 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     // v2.6.25 share / send-to surface.
     register(window, "copy-title-and-url", |w| w.act_copy_title_and_url());
     register(window, "share-email", |w| w.act_share_email());
-    register(window, "share-pocket", |w| w.act_share_pocket());
     register(window, "share-instapaper", |w| w.act_share_instapaper());
 
     // v2.7.0 — custom Smart Feeds.
