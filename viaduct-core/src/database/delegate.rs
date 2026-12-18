@@ -105,6 +105,10 @@ const SYNC_CGET_TAGS: &str = "sync-cget-tags";
 /// real ids) and sets this flag.
 const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
 
+/// `db_info` flag: the Miniflux account's full unread/starred status
+/// reconcile has completed at least once.
+const MINIFLUX_FULL_STATUS_RECONCILED_KEY: &str = "miniflux-full-status-reconciled";
+
 async fn load_conditional_get(account: &Account, key: &str) -> Result<ConditionalGetHeaders> {
     let etag = account
         .db_info_get(&format!("{key}-etag"))
@@ -1383,10 +1387,18 @@ impl MinifluxAccountDelegate {
             })
             .await?;
 
+        // The full unread/starred reconcile runs on the initial sync and
+        // again on every sync until one completes. Keying it on the
+        // last-fetch stamp alone (which step 3 commits before step 4 runs)
+        // meant a first sync that failed in step 4 never retried it.
         let is_initial_sync = account
             .db_info_get("miniflux-last-article-fetch")
             .await?
-            .is_none();
+            .is_none()
+            || account
+                .db_info_get(MINIFLUX_FULL_STATUS_RECONCILED_KEY)
+                .await?
+                .is_none();
 
         // 2. Send article status (local -> remote). A failed send must
         // not block the article fetch.
@@ -1406,6 +1418,9 @@ impl MinifluxAccountDelegate {
         // entries those sets reference.
         if is_initial_sync {
             self.reconcile_all_article_statuses(account).await?;
+            account
+                .db_info_set(MINIFLUX_FULL_STATUS_RECONCILED_KEY, "1")
+                .await?;
         }
 
         // 5. Missing-article backfill.
