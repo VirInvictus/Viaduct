@@ -707,6 +707,15 @@ impl ViaductWindow {
 
                         let populate_at = std::time::Instant::now();
                         timeline.populate(articles);
+                        // Start the new list at the top. GtkListView kept the
+                        // previous list's scroll offset, so after reading an
+                        // article in one feed the next feed opened hundreds
+                        // of rows down.
+                        if count > 0 {
+                            timeline
+                                .list_view()
+                                .scroll_to(0, gtk::ListScrollFlags::NONE, None);
+                        }
                         // A real selection that fetches empty gets the
                         // "nothing fetched yet" state; the generic
                         // "Select a feed" copy would be wrong here.
