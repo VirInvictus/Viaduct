@@ -48,6 +48,10 @@ pub struct Account {
     opml: tokio::sync::Mutex<Option<OpmlFile>>,
     /// This account's subscription file (see `paths::account_opml_path`).
     opml_path: std::path::PathBuf,
+    /// Per-feed counts of articles a sync stored for the first time,
+    /// collected by `upsert_synced_articles` until the refresh cycle takes
+    /// them for its new-article notifications.
+    synced_new_counts: std::sync::Mutex<HashMap<String, usize>>,
     delegate: Arc<dyn AccountDelegate>,
 }
 
@@ -129,6 +133,7 @@ impl Account {
             opml_writer,
             opml: tokio::sync::Mutex::new(None),
             opml_path: opml_file_path,
+            synced_new_counts: std::sync::Mutex::new(HashMap::new()),
             delegate,
         };
         account.adopt_shared_opml(kind).await;
@@ -1452,8 +1457,27 @@ impl Account {
             }))
             .await
             .map_err(|_| ViaductError::Database(DatabaseError::WriterGone))?;
-        rx.await
-            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))
+        let per_feed_new = rx
+            .await
+            .unwrap_or_else(|_| Err(ViaductError::Database(DatabaseError::WriterGone)))?;
+        if let Ok(mut collected) = self.synced_new_counts.lock() {
+            for (feed_id, count) in &per_feed_new {
+                *collected.entry(feed_id.clone()).or_insert(0) += count;
+            }
+        }
+        Ok(per_feed_new)
+    }
+
+    /// Take the per-feed new-article counts the sync has stored since the
+    /// last call. The per-feed refresher counts what it fetches itself; a
+    /// sync account's articles arrive through the sync instead, so without
+    /// these its refresh cycles never reported anything new and its
+    /// new-article notifications never fired.
+    pub fn take_synced_new_counts(&self) -> HashMap<String, usize> {
+        self.synced_new_counts
+            .lock()
+            .map(|mut c| std::mem::take(&mut *c))
+            .unwrap_or_default()
     }
 
     /// Server-affirmed article deletion (NNW `Account.deleteStatuses`,

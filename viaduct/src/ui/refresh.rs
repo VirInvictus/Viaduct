@@ -170,7 +170,12 @@ impl ViaductWindow {
                 let (opml_changed, sync_error) = sync_and_compare_opml(&account).await;
                 let _ = done_tx.send(RefreshTally {
                     feeds_attempted: 0,
-                    per_feed_new: std::collections::HashMap::new(),
+                    // A sync that fills an empty list is the account's
+                    // first download, not news: drop its counts.
+                    per_feed_new: {
+                        account.take_synced_new_counts();
+                        std::collections::HashMap::new()
+                    },
                     opml_changed,
                     sync_error,
                 });
@@ -693,7 +698,7 @@ async fn run_refresh_with_tally(
         refresher.refresh_feeds(paired).await;
     }
     drop(refresher);
-    let per_feed_new = drain.await.unwrap_or_default();
+    let mut per_feed_new = drain.await.unwrap_or_default();
     // v2.6.14: force mimalloc to return per-cycle transient pages to
     // the OS before we log post-cycle RSS. Without this, the cycle's
     // freed-but-cached allocations sit in mimalloc's internal pools
@@ -733,6 +738,9 @@ async fn run_refresh_with_tally(
     // sidebar without a restart, and surfaces the one actionable sync
     // failure (a missing Inoreader app registration) to the user.
     let (opml_changed, sync_error) = sync_and_compare_opml(&account).await;
+    for (feed_id, count) in account.take_synced_new_counts() {
+        *per_feed_new.entry(feed_id).or_insert(0) += count;
+    }
     RefreshTally {
         feeds_attempted,
         per_feed_new,
