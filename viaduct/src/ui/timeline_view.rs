@@ -191,11 +191,16 @@ impl TimelineView {
                 // (a GLib CRITICAL, fatal under G_DEBUG=fatal-criticals).
                 *view.imp().search_timeout.borrow_mut() = None;
                 if query.trim().is_empty() {
-                    // Clearing the search reverts the timeline to
-                    // whatever the sidebar selection currently shows;
-                    // for port-first we just empty it. The user can
-                    // re-click the sidebar.
+                    // Clearing the search brings back the timeline of
+                    // whatever the sidebar has selected, as NetNewsWire
+                    // does; with nothing selected it stays empty.
                     view.clear();
+                    if let Some(window) = view
+                        .root()
+                        .and_downcast::<crate::ui::window::ViaductWindow>()
+                    {
+                        window.reload_current_timeline();
+                    }
                     return;
                 }
                 let fts_query = format!("{}*", escape_fts5(&query));
