@@ -106,3 +106,34 @@ async fn token_is_not_sent_to_another_host_on_redirect() {
     assert!(!other_contacted, "the redirect reached the other host");
     assert!(!matches!(result, Ok(Some(_))));
 }
+
+fn basic() -> MinifluxCredentials {
+    MinifluxCredentials::Basic {
+        username: "reader".into(),
+        password: "synthetic-password".into(),
+    }
+}
+
+#[tokio::test]
+async fn unknown_bookmark_state_is_kept_for_a_retry() {
+    // An older server's entry that carries no `starred` field: nothing is
+    // toggled and the entry comes back as unconfirmed.
+    let (url, server) = one_shot(r#"{"id":1,"feed_id":5}"#).await;
+    let unconfirmed = MinifluxAPICaller::new()
+        .update_entries_starred(&url, &basic(), &[1], true, false)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(unconfirmed, vec![1]);
+}
+
+#[tokio::test]
+async fn bookmark_already_in_place_is_confirmed() {
+    let (url, server) = one_shot(r#"{"id":1,"feed_id":5,"starred":true}"#).await;
+    let unconfirmed = MinifluxAPICaller::new()
+        .update_entries_starred(&url, &basic(), &[1], true, false)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(unconfirmed.is_empty());
+}

@@ -924,6 +924,12 @@ impl MinifluxAPICaller {
     /// starred state differs. Not atomic — a change made elsewhere
     /// between the fetch and the toggle gets flipped — exactly as
     /// upstream documents.
+    ///
+    /// Returns the ids whose state couldn't be confirmed (the fallback
+    /// fetched an entry that carried no `starred` field), so the caller
+    /// keeps them queued for the next sync. They used to count as sent,
+    /// and the queued change was dropped although nothing had changed on
+    /// the server. An entry the server no longer has counts as done.
     pub async fn update_entries_starred(
         &self,
         endpoint: &Url,
@@ -931,9 +937,9 @@ impl MinifluxAPICaller {
         entry_ids: &[i64],
         starred: bool,
         supports_batch_starred: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         if entry_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if supports_batch_starred {
             let payload = MinifluxUpdateEntriesPayload {
@@ -941,30 +947,32 @@ impl MinifluxAPICaller {
                 status: None,
                 starred: Some(starred),
             };
-            self.update_entries(endpoint, credentials, payload).await
-        } else {
-            for entry_id in entry_ids {
-                let Some(entry) = self
-                    .retrieve_entry(endpoint, credentials, *entry_id)
-                    .await?
-                else {
-                    continue;
-                };
-                // Unknown state can't be toggled safely, and the correct
-                // state needs no toggle.
-                let Some(entry_starred) = entry.starred else {
-                    continue;
-                };
-                if entry_starred == starred {
-                    continue;
-                }
-                let url = api_url(endpoint, &format!("entries/{entry_id}/bookmark"), &[])?;
-                let request = credentials.apply(self.client.put(url));
-                self.expect_success(request.send().await.map_err(http_err)?)
-                    .await?;
-            }
-            Ok(())
+            self.update_entries(endpoint, credentials, payload).await?;
+            return Ok(Vec::new());
         }
+        let mut unconfirmed = Vec::new();
+        for entry_id in entry_ids {
+            let Some(entry) = self
+                .retrieve_entry(endpoint, credentials, *entry_id)
+                .await?
+            else {
+                continue;
+            };
+            // Unknown state can't be toggled safely; keep it for a retry.
+            let Some(entry_starred) = entry.starred else {
+                unconfirmed.push(*entry_id);
+                continue;
+            };
+            // The correct state needs no toggle.
+            if entry_starred == starred {
+                continue;
+            }
+            let url = api_url(endpoint, &format!("entries/{entry_id}/bookmark"), &[])?;
+            let request = credentials.apply(self.client.put(url));
+            self.expect_success(request.send().await.map_err(http_err)?)
+                .await?;
+        }
+        Ok(unconfirmed)
     }
 
     async fn update_entries(

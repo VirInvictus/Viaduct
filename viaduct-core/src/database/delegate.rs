@@ -1129,6 +1129,7 @@ impl MinifluxAccountDelegate {
                     self.caller
                         .update_entries_read(&endpoint, &credentials, chunk, flag)
                         .await
+                        .map(|()| Vec::new())
                 } else {
                     self.caller
                         .update_entries_starred(
@@ -1141,9 +1142,28 @@ impl MinifluxAccountDelegate {
                         .await
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(unconfirmed) => {
+                        // Entries whose state the server didn't report stay
+                        // queued for the next sync.
+                        if !unconfirmed.is_empty() {
+                            let retry: Vec<(String, String)> = unconfirmed
+                                .iter()
+                                .map(|id| (id.to_string(), key.to_string()))
+                                .collect();
+                            if let Err(e) = account
+                                .reset_sync_statuses_selected_for_processing(retry)
+                                .await
+                            {
+                                tracing::warn!(
+                                    ?e,
+                                    key,
+                                    "unconfirmed status rows could not be un-selected; reset-all at cycle end re-arms them"
+                                );
+                            }
+                        }
                         let pairs: Vec<(String, String)> = chunk
                             .iter()
+                            .filter(|id| !unconfirmed.contains(id))
                             .map(|id| (id.to_string(), key.to_string()))
                             .collect();
                         if let Err(e) = account
@@ -1156,7 +1176,7 @@ impl MinifluxAccountDelegate {
                                 "landed status rows could not be cleared; a later cycle re-arms them"
                             );
                         }
-                        sent_count += chunk.len();
+                        sent_count += chunk.len() - unconfirmed.len();
                     }
                     Err(e) => {
                         saved_error = Some(e);
