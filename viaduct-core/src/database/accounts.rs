@@ -208,31 +208,33 @@ impl Account {
     /// Replace the whole subscription list. Prefer [`Account::update_opml`]
     /// for edits, which can't lose a concurrent change.
     pub async fn save_opml(&self, file: OpmlFile) -> Result<()> {
-        let pending = {
-            let mut cached = self.opml.lock().await;
-            *cached = Some(file.clone());
-            self.opml_writer.queue(file).await?
-        };
-        OpmlWriter::wait(pending).await
+        let mut cached = self.opml.lock().await;
+        let pending = self.opml_writer.queue(file.clone()).await?;
+        OpmlWriter::wait(pending).await?;
+        *cached = Some(file);
+        Ok(())
     }
 
     /// Read-modify-write the subscription list as one step: `edit` runs on
-    /// the latest list under the edit lock and the result is queued for
-    /// saving before the lock is released, so concurrent edits apply one
-    /// after the other. `edit` returns whether it changed anything (plus
+    /// a copy of the latest list under the edit lock, which is held until
+    /// the save is on disk, so concurrent edits apply one after the other.
+    /// `edit` returns whether it changed anything (plus
     /// any value for the caller); nothing is saved when it didn't.
     pub async fn update_opml<R>(&self, edit: impl FnOnce(&mut OpmlFile) -> (bool, R)) -> Result<R> {
-        let (pending, value) = {
-            let mut cached = self.opml.lock().await;
-            let opml = Self::cached_opml(&mut cached, &self.opml_path).await?;
-            let (changed, value) = edit(opml);
-            if !changed {
-                return Ok(value);
-            }
-            let snapshot = opml.clone();
-            (self.opml_writer.queue(snapshot).await?, value)
-        };
+        let mut cached = self.opml.lock().await;
+        let mut draft = Self::cached_opml(&mut cached, &self.opml_path)
+            .await?
+            .clone();
+        let (changed, value) = edit(&mut draft);
+        if !changed {
+            return Ok(value);
+        }
+        // The edit reaches the cache only once it is on disk. A failed save
+        // used to leave it in memory, and the next successful save wrote it
+        // out after all, though the caller had been told it failed.
+        let pending = self.opml_writer.queue(draft.clone()).await?;
         OpmlWriter::wait(pending).await?;
+        *cached = Some(draft);
         Ok(value)
     }
 
