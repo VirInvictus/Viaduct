@@ -985,6 +985,20 @@ impl ReaderAPICaller {
         request_type: ItemIDType,
         feed_id: Option<&str>,
     ) -> Result<Vec<String>> {
+        self.retrieve_item_ids_since(auth_token, request_type, feed_id, None)
+            .await
+    }
+
+    /// [`Self::retrieve_item_ids`] limited to items newer than `since`
+    /// (Unix seconds, the Reader API's `ot`), for the all-items lists
+    /// (NNW's `allForAccount` fetch since the last article fetch).
+    pub async fn retrieve_item_ids_since(
+        &self,
+        auth_token: &str,
+        request_type: ItemIDType,
+        feed_id: Option<&str>,
+        since: Option<i64>,
+    ) -> Result<Vec<String>> {
         let mut results = Vec::new();
         let mut continuation: Option<String> = None;
 
@@ -1013,6 +1027,14 @@ impl ReaderAPICaller {
                 }
             }
 
+            if let Some(since) = since
+                && matches!(
+                    request_type,
+                    ItemIDType::AllForAccount | ItemIDType::AllForFeed
+                )
+            {
+                query.push(("ot", since.to_string()));
+            }
             if let Some(c) = &continuation {
                 query.push(("c", c.clone()));
             }

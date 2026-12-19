@@ -103,6 +103,12 @@ const SYNC_CGET_TAGS: &str = "sync-cget-tags";
 /// again. The first sync that knows its subscription list drops the
 /// unstarred hashed rows in those feeds (the reconcile and backfill bring
 /// the server's articles back under their real ids) and sets this flag.
+/// `db_info` key: start of the last Inoreader all-items fetch (Unix
+/// seconds), the next one's `ot` (NNW `lastArticleFetchStartTime`).
+const INOREADER_LAST_ARTICLE_FETCH_KEY: &str = "inoreader-last-article-fetch";
+/// How far back the first all-items fetch reaches (NNW: three months).
+const ARTICLE_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
+
 const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
 
 /// `db_info` flag: the Miniflux account's full unread/starred status
@@ -533,6 +539,26 @@ impl InoreaderAccountDelegate {
         if self.should_skip_status_downloads_to_conserve_quota().await {
             tracing::debug!("inoreader: status reconcile skipped for quota");
         } else {
+            // NNW's `allForAccount` step: every item in the reading list
+            // since the last article fetch (three months back on the
+            // first sync) is marked read, the unread download below puts
+            // back the ones still unread, and step 4 fetches the bodies.
+            // Without it only unread and starred items ever arrived, so a
+            // new profile had none of the account's read history.
+            let fetch_start = chrono::Utc::now().timestamp();
+            let since = account
+                .db_info_get(INOREADER_LAST_ARTICLE_FETCH_KEY)
+                .await?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(fetch_start - ARTICLE_HISTORY_SECS);
+            let all_ids = self
+                .caller
+                .retrieve_item_ids_since(auth_token, ItemIDType::AllForAccount, None, Some(since))
+                .await?;
+            if !all_ids.is_empty() {
+                account.update_statuses_read(all_ids, true).await?;
+            }
+
             let remote_unread_ids: std::collections::HashSet<String> = self
                 .caller
                 .retrieve_item_ids(auth_token, ItemIDType::Unread, None)
@@ -619,6 +645,9 @@ impl InoreaderAccountDelegate {
                     .update_statuses_starred(delta_unstarred, false)
                     .await?;
             }
+            account
+                .db_info_set(INOREADER_LAST_ARTICLE_FETCH_KEY, &fetch_start.to_string())
+                .await?;
         }
 
         // 4. Refresh Missing Articles
