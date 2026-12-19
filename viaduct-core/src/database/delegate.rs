@@ -887,6 +887,24 @@ const MISSING_ARTICLES_FETCH_LIMIT: usize = 250;
 /// chunk of this many (upstream `missingArticlesChunkSize`).
 const MISSING_ARTICLES_CHUNK_SIZE: usize = 50;
 
+/// Forget what the account learned from its previous Miniflux server,
+/// for when the server address changes: the last-fetch stamp, the
+/// completed-reconcile flag and the detected version, so the next sync
+/// starts as a first sync against the new server, and the queued status
+/// changes, whose entry ids belong to the old server and would toggle
+/// unrelated entries on the new one. Called from the account dialog.
+pub async fn forget_miniflux_server_state(account: &Account) -> Result<()> {
+    for key in [
+        "miniflux-last-article-fetch",
+        MINIFLUX_FULL_STATUS_RECONCILED_KEY,
+        MINIFLUX_DETECTED_VERSION_KEY,
+    ] {
+        account.db_info_set(key, "").await?;
+    }
+    account.wipe_sync_statuses().await?;
+    Ok(())
+}
+
 pub struct MinifluxAccountDelegate {
     caller: crate::network::miniflux::MinifluxAPICaller,
     rate_limiter: SyncRateLimiter,
@@ -1445,11 +1463,11 @@ impl MinifluxAccountDelegate {
         let is_initial_sync = account
             .db_info_get("miniflux-last-article-fetch")
             .await?
-            .is_none()
+            .is_none_or(|v| v.is_empty())
             || account
                 .db_info_get(MINIFLUX_FULL_STATUS_RECONCILED_KEY)
                 .await?
-                .is_none();
+                .is_none_or(|v| v.is_empty());
 
         // 2. Send article status (local -> remote). A failed send must
         // not block the article fetch.

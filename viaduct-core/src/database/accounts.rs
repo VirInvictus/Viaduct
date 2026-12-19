@@ -185,7 +185,7 @@ impl Account {
             AccountKind::Miniflux => {
                 matches!(
                     self.db_info_get("miniflux-last-article-fetch").await,
-                    Ok(Some(_))
+                    Ok(Some(v)) if !v.is_empty()
                 )
             }
             AccountKind::Inoreader => {
