@@ -25,10 +25,13 @@ fn attachment_from_attrs(e: &quick_xml::events::BytesStart, size_key: &[u8]) -> 
     let mut duration: Option<i64> = None;
     for attr in e.attributes().filter_map(|a| a.ok()) {
         let key = attr.key.as_ref();
+        // Attribute values are decoded once (`&amp;` becomes `&`); the raw
+        // bytes used to be taken as is, so an enclosure URL kept `&amp;`
+        // and the media server saw a different query parameter.
         if key == b"url" {
-            url = str::from_utf8(attr.value.as_ref()).ok().map(String::from);
+            url = attr.unescape_value().ok().map(|v| v.into_owned());
         } else if key == b"type" {
-            mime_type = str::from_utf8(attr.value.as_ref()).ok().map(String::from);
+            mime_type = attr.unescape_value().ok().map(|v| v.into_owned());
         } else if key == size_key {
             size = str::from_utf8(attr.value.as_ref())
                 .ok()
@@ -312,7 +315,12 @@ fn rss_prefix_is_consumed(prefix: &[u8]) -> bool {
 
 fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
     let mut reader = Reader::from_reader(data);
-    reader.config_mut().trim_text(true);
+    // Text is collected per element and trimmed once at its end tag: a
+    // field made of text, CDATA and more text (`Before <![CDATA[middle]]>
+    // after`) arrives as several events, and per-event trimming plus
+    // first-event-wins kept only "Before".
+    reader.config_mut().trim_text(false);
+    let mut pending_text: Option<String> = None;
     let mut buf = Vec::new();
 
     let mut title = None;
@@ -349,9 +357,43 @@ fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
 
     let mut current_tag = Vec::new();
 
+    // Hands collected text to `rss_handle_text_or_cdata` for the current
+    // tag, trimmed once; whitespace-only text between elements is dropped.
+    macro_rules! flush_text {
+        ($text:expr) => {
+            if let Some(text) = $text
+                && !text.trim().is_empty()
+            {
+                rss_handle_text_or_cdata(
+                    text.trim().to_string(),
+                    in_item,
+                    in_channel_image,
+                    &current_tag,
+                    current_guid_is_permalink,
+                    &mut current_item_title,
+                    &mut current_item_link,
+                    &mut current_item_body,
+                    &mut current_item_guid,
+                    &mut current_item_permalink,
+                    &mut current_item_date,
+                    &mut current_item_authors,
+                    &mut icon_url,
+                    &mut title,
+                    &mut home_page_url,
+                    &mut language,
+                );
+            }
+        };
+    }
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
+                // Text before a child element belongs to the enclosing
+                // field (inline markup in a title, say): hand it over now.
+                let text = pending_text.take();
+                if namespace_element_depth == 0 && !in_text_input {
+                    flush_text!(text);
+                }
                 if namespace_element_depth > 0 {
                     namespace_element_depth += 1;
                     current_tag.clear();
@@ -403,9 +445,9 @@ fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
                     if is_rdf {
                         for attr in e.attributes().filter_map(|a| a.ok()) {
                             if attr.key.as_ref() == b"rdf:about"
-                                && let Ok(val) = str::from_utf8(attr.value.as_ref())
+                                && let Ok(val) = attr.unescape_value()
                             {
-                                let val_str = val.to_string();
+                                let val_str = val.into_owned();
                                 current_item_guid = Some(val_str.clone());
                                 current_item_permalink = Some(val_str);
                             }
@@ -475,41 +517,15 @@ fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if namespace_element_depth > 0 {
-                    buf.clear();
-                    continue;
-                }
-                if in_text_input {
+                if namespace_element_depth > 0 || in_text_input {
                     buf.clear();
                     continue;
                 }
                 let Ok(text) = e.unescape() else { continue };
-                let text_str = text.to_string();
-                rss_handle_text_or_cdata(
-                    text_str,
-                    in_item,
-                    in_channel_image,
-                    &current_tag,
-                    current_guid_is_permalink,
-                    &mut current_item_title,
-                    &mut current_item_link,
-                    &mut current_item_body,
-                    &mut current_item_guid,
-                    &mut current_item_permalink,
-                    &mut current_item_date,
-                    &mut current_item_authors,
-                    &mut icon_url,
-                    &mut title,
-                    &mut home_page_url,
-                    &mut language,
-                );
+                pending_text.get_or_insert_with(String::new).push_str(&text);
             }
             Ok(Event::CData(ref e)) => {
-                if namespace_element_depth > 0 {
-                    buf.clear();
-                    continue;
-                }
-                if in_text_input {
+                if namespace_element_depth > 0 || in_text_input {
                     buf.clear();
                     continue;
                 }
@@ -519,27 +535,12 @@ fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
                 // before this branch existed those bodies were dropped
                 // on the floor entirely (empty article panes for the
                 // majority of feeds we see in the wild).
-                let text_str = String::from_utf8_lossy(e.as_ref()).into_owned();
-                rss_handle_text_or_cdata(
-                    text_str,
-                    in_item,
-                    in_channel_image,
-                    &current_tag,
-                    current_guid_is_permalink,
-                    &mut current_item_title,
-                    &mut current_item_link,
-                    &mut current_item_body,
-                    &mut current_item_guid,
-                    &mut current_item_permalink,
-                    &mut current_item_date,
-                    &mut current_item_authors,
-                    &mut icon_url,
-                    &mut title,
-                    &mut home_page_url,
-                    &mut language,
-                );
+                pending_text
+                    .get_or_insert_with(String::new)
+                    .push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(ref e)) => {
+                let text = pending_text.take();
                 if namespace_element_depth > 0 {
                     namespace_element_depth -= 1;
                     current_tag.clear();
@@ -548,6 +549,9 @@ fn parse_rss(data: &[u8], feed_url: &str, is_rdf: bool) -> Result<ParsedFeed> {
                 }
                 let name = e.local_name();
                 let name_ref = name.as_ref();
+                if !in_text_input {
+                    flush_text!(text);
+                }
                 current_tag.clear();
 
                 if in_text_input {
@@ -677,10 +681,9 @@ fn handle_atom_link_attributes(e: &quick_xml::events::BytesStart, ctx: &mut Atom
     let mut title: Option<String> = None;
     for attr in e.attributes().filter_map(|a| a.ok()) {
         match attr.key.as_ref() {
+            // Decoded once, like RSS enclosures: `&amp;` in an href is `&`.
             b"href" => {
-                href = str::from_utf8(attr.value.as_ref())
-                    .ok()
-                    .map(|s| s.to_string());
+                href = attr.unescape_value().ok().map(|v| v.into_owned());
             }
             b"rel" => {
                 if let Ok(val) = str::from_utf8(attr.value.as_ref()) {
@@ -688,7 +691,7 @@ fn handle_atom_link_attributes(e: &quick_xml::events::BytesStart, ctx: &mut Atom
                 }
             }
             b"type" => {
-                mime_type = str::from_utf8(attr.value.as_ref()).ok().map(String::from);
+                mime_type = attr.unescape_value().ok().map(|v| v.into_owned());
             }
             b"length" => {
                 size_in_bytes = str::from_utf8(attr.value.as_ref())
@@ -697,7 +700,7 @@ fn handle_atom_link_attributes(e: &quick_xml::events::BytesStart, ctx: &mut Atom
                     .filter(|n| *n > 0);
             }
             b"title" => {
-                title = str::from_utf8(attr.value.as_ref()).ok().map(String::from);
+                title = attr.unescape_value().ok().map(|v| v.into_owned());
             }
             _ => {}
         }
@@ -783,11 +786,11 @@ fn capture_atom_xhtml_inner<R: std::io::BufRead>(reader: &mut Reader<R>) -> Opti
     let mut writer = quick_xml::Writer::new(&mut out);
     let mut buf = Vec::new();
     let mut depth: i32 = 1;
-    // The outer parser uses trim_text(true) so titles / IDs come back clean.
     // For xhtml capture we need raw whitespace preserved or "foo <em>bar</em>"
-    // collapses to "foo<em>bar</em>". Flip it off, capture, restore.
+    // collapses to "foo<em>bar</em>". The Atom parser, its only caller,
+    // already reads untrimmed (it trims each field once), so this stays off.
     reader.config_mut().trim_text(false);
-    let result = loop {
+    loop {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -816,9 +819,7 @@ fn capture_atom_xhtml_inner<R: std::io::BufRead>(reader: &mut Reader<R>) -> Opti
             Ok(Event::Eof) | Err(_) => break None,
             _ => (),
         }
-    };
-    reader.config_mut().trim_text(true);
-    result
+    }
 }
 
 /// Returns true when an Atom Start tag carries `type="xhtml"`.
@@ -991,7 +992,9 @@ fn resolved_html_body(
 
 fn parse_atom(data: &[u8], feed_url: &str) -> Result<ParsedFeed> {
     let mut reader = Reader::from_reader(data);
-    reader.config_mut().trim_text(true);
+    // Text is collected per element and trimmed once (see parse_rss).
+    reader.config_mut().trim_text(false);
+    let mut pending_text: Option<String> = None;
     let mut buf = Vec::new();
 
     let mut title = None;
@@ -1034,9 +1037,45 @@ fn parse_atom(data: &[u8], feed_url: &str) -> Result<ParsedFeed> {
     // escaped-HTML resolution gate (html / text/html only).
     let mut current_content_type: Option<String> = None;
 
+    // Hands collected text to `atom_handle_text_or_cdata` for the current
+    // tag, trimmed once; whitespace-only text between elements is dropped.
+    // Runs before the element's base and content type are popped.
+    macro_rules! flush_text {
+        ($text:expr) => {
+            if let Some(text) = $text
+                && !text.trim().is_empty()
+            {
+                let text_str = text.trim().to_string();
+                atom_handle_text_or_cdata(
+                    text_str,
+                    in_item,
+                    in_author,
+                    in_source,
+                    &current_tag,
+                    base_stack.last().cloned().flatten(),
+                    current_content_type.as_deref(),
+                    &mut current_author,
+                    &mut current_item_title,
+                    &mut current_item_body,
+                    &mut current_item_summary,
+                    &mut current_item_guid,
+                    &mut current_item_date,
+                    &mut current_item_date_modified,
+                    &mut title,
+                    &mut icon_url,
+                    &mut logo_url,
+                );
+            }
+        };
+    }
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
+                // Text before a child element belongs to the enclosing one.
+                let text = pending_text.take();
+                if namespace_element_depth == 0 {
+                    flush_text!(text);
+                }
                 // Every element pushes one entry (the inherited base when
                 // it carries no usable xml:base), so the End arm can pop
                 // unconditionally. Skipped namespaced-subtree elements
@@ -1203,26 +1242,7 @@ fn parse_atom(data: &[u8], feed_url: &str) -> Result<ParsedFeed> {
                     continue;
                 }
                 let Ok(text) = e.unescape() else { continue };
-                let text_str = text.to_string();
-                atom_handle_text_or_cdata(
-                    text_str,
-                    in_item,
-                    in_author,
-                    in_source,
-                    &current_tag,
-                    base_stack.last().cloned().flatten(),
-                    current_content_type.as_deref(),
-                    &mut current_author,
-                    &mut current_item_title,
-                    &mut current_item_body,
-                    &mut current_item_summary,
-                    &mut current_item_guid,
-                    &mut current_item_date,
-                    &mut current_item_date_modified,
-                    &mut title,
-                    &mut icon_url,
-                    &mut logo_url,
-                );
+                pending_text.get_or_insert_with(String::new).push_str(&text);
             }
             Ok(Event::CData(ref e)) => {
                 if namespace_element_depth > 0 {
@@ -1235,28 +1255,15 @@ fn parse_atom(data: &[u8], feed_url: &str) -> Result<ParsedFeed> {
                 // dropping their content entirely. Less common than RSS
                 // but still encountered (e.g. some Hugo + Jekyll
                 // templates).
-                let text_str = String::from_utf8_lossy(e.as_ref()).into_owned();
-                atom_handle_text_or_cdata(
-                    text_str,
-                    in_item,
-                    in_author,
-                    in_source,
-                    &current_tag,
-                    base_stack.last().cloned().flatten(),
-                    current_content_type.as_deref(),
-                    &mut current_author,
-                    &mut current_item_title,
-                    &mut current_item_body,
-                    &mut current_item_summary,
-                    &mut current_item_guid,
-                    &mut current_item_date,
-                    &mut current_item_date_modified,
-                    &mut title,
-                    &mut icon_url,
-                    &mut logo_url,
-                );
+                pending_text
+                    .get_or_insert_with(String::new)
+                    .push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(ref e)) => {
+                let text = pending_text.take();
+                if namespace_element_depth == 0 {
+                    flush_text!(text);
+                }
                 // Every Start pushed one base entry; pop it before any
                 // branch so the skip / feed-break paths stay balanced.
                 base_stack.pop();
@@ -1485,6 +1492,49 @@ pub fn parse_opml(data: &[u8]) -> Result<OpmlDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field made of text, CDATA and more text keeps all of it, with
+    /// its inner spaces, and is trimmed once at the end.
+    #[test]
+    fn rss_mixed_text_and_cdata_title_is_whole() {
+        let data = br#"<rss version="2.0"><channel><title> Feed </title><item><title>Before <![CDATA[middle]]> after</title><guid>a</guid></item></channel></rss>"#;
+        let feed = parse_feed(data, "https://news.example/rss").unwrap();
+        assert_eq!(feed.title.as_deref(), Some("Feed"));
+        assert_eq!(feed.items[0].title.as_deref(), Some("Before middle after"));
+    }
+
+    /// An enclosure URL's `&amp;` is decoded once.
+    #[test]
+    fn rss_enclosure_url_is_decoded_once() {
+        let data = br#"<rss version="2.0"><channel><title>Feed</title><item><title>t</title><guid>a</guid><enclosure url="https://news.example/a.mp3?a=1&amp;b=2" type="audio/mpeg" length="30"/></item></channel></rss>"#;
+        let feed = parse_feed(data, "https://news.example/rss").unwrap();
+        assert_eq!(
+            feed.items[0].attachments[0].url,
+            "https://news.example/a.mp3?a=1&b=2"
+        );
+    }
+
+    /// Text before inline markup in a title still reaches the title, as
+    /// it did when each text event was handled on its own.
+    #[test]
+    fn rss_title_with_inline_markup_keeps_its_leading_text() {
+        let data = br#"<rss version="2.0"><channel><title>Feed</title><item><title>Hello <b>bold</b></title><guid>a</guid></item></channel></rss>"#;
+        let feed = parse_feed(data, "https://news.example/rss").unwrap();
+        assert_eq!(feed.items[0].title.as_deref(), Some("Hello"));
+    }
+
+    /// Atom gets the same: a mixed title is whole and an enclosure href
+    /// is decoded once.
+    #[test]
+    fn atom_mixed_title_and_enclosure_href() {
+        let data = br#"<feed xmlns="http://www.w3.org/2005/Atom"><title>F</title><entry><id>a</id><title>Before <![CDATA[middle]]> after</title><link rel="enclosure" type="audio/mpeg" href="https://x.example/a.mp3?a=1&amp;b=2"/></entry></feed>"#;
+        let feed = parse_feed(data, "https://x.example/atom").unwrap();
+        assert_eq!(feed.items[0].title.as_deref(), Some("Before middle after"));
+        assert_eq!(
+            feed.items[0].attachments[0].url,
+            "https://x.example/a.mp3?a=1&b=2"
+        );
+    }
 
     #[test]
     fn atom_author_name_email_uri_captured() {
