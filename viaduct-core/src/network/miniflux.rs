@@ -48,8 +48,9 @@ const FEED_ALREADY_EXISTS_MESSAGE: &str = "already exists";
 /// prefer it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MinifluxCredentials {
-    /// `Authorization: Bearer <token>` (a Miniflux API token generated
-    /// in the server's settings page). `username` is what the user
+    /// An API token generated in the server's settings page, sent in the
+    /// `X-Auth-Token` header, the one Miniflux's API reference documents
+    /// for API keys (it used to go out as `Authorization: Bearer`). `username` is what the user
     /// typed; `validate_credentials` fills it from `/v1/me` when empty,
     /// like upstream.
     ApiToken { username: String, token: String },
@@ -60,7 +61,7 @@ pub enum MinifluxCredentials {
 impl MinifluxCredentials {
     fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::ApiToken { token, .. } => request.bearer_auth(token),
+            Self::ApiToken { token, .. } => request.header("X-Auth-Token", token),
             Self::Basic { username, password } => request.basic_auth(username, Some(password)),
         }
     }
