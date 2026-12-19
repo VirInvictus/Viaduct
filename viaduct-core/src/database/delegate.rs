@@ -656,7 +656,12 @@ impl InoreaderAccountDelegate {
                     }
                 }
                 if !articles.is_empty() {
-                    account.batch_insert_articles(articles).await?;
+                    // Through the counting upsert, so the refresh cycle
+                    // hears about the new articles (notifications, toast):
+                    // the per-feed refresher no longer fetches Inoreader
+                    // feeds. The reconcile has already written these
+                    // items' statuses; the default only fills a gap.
+                    account.upsert_synced_articles(articles, false).await?;
                 }
             }
         }

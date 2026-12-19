@@ -178,6 +178,7 @@ impl ViaductWindow {
                     },
                     opml_changed,
                     sync_error,
+                    synced: !account.is_local_account(),
                 });
                 return;
             }
@@ -349,7 +350,20 @@ impl ViaductWindow {
 
     fn show_refresh_toast(&self, tally: &RefreshTally) {
         let total = tally.total_new_articles();
-        let msg = if tally.feeds_attempted == 0 {
+        // A sync account's feeds are fetched by its server, so it attempts
+        // no feeds itself; it used to be told its subscription list was
+        // empty after every refresh.
+        let msg = if tally.synced {
+            if total == 0 {
+                "Synced — no new articles.".to_string()
+            } else {
+                format!(
+                    "Synced — {} new article{}.",
+                    total,
+                    if total == 1 { "" } else { "s" }
+                )
+            }
+        } else if tally.feeds_attempted == 0 {
             "No feeds in subscription list.".to_string()
         } else if total == 0 {
             format!(
@@ -620,6 +634,9 @@ pub(crate) struct RefreshTally {
     /// a toast. `Some` only for a missing Inoreader app registration;
     /// other sync failures stay log-only.
     pub sync_error: Option<String>,
+    /// The cycle was a sync account's: the server fetches its feeds, so
+    /// `feeds_attempted` is 0 and says nothing about the subscriptions.
+    pub synced: bool,
 }
 
 impl RefreshTally {
@@ -746,6 +763,7 @@ async fn run_refresh_with_tally(
         per_feed_new,
         opml_changed,
         sync_error,
+        synced: !account.is_local_account(),
     }
 }
 
