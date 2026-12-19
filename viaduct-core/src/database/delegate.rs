@@ -354,11 +354,30 @@ impl InoreaderAccountDelegate {
         // rather than reconciling against a half-present server picture.
         let sub_cget = load_conditional_get(account, SYNC_CGET_SUBSCRIPTIONS).await?;
         let tags_cget = load_conditional_get(account, SYNC_CGET_TAGS).await?;
-        let subscriptions = self
+        let mut subscriptions = self
             .caller
             .retrieve_subscriptions(auth_token, &sub_cget)
             .await?;
-        let tags = self.caller.retrieve_tags(auth_token, &tags_cget).await?;
+        let mut tags = self.caller.retrieve_tags(auth_token, &tags_cget).await?;
+        // The reconcile needs both lists. When only one comes back 304,
+        // fetch that one again without validators: skipping the reconcile
+        // instead meant an unchanged tag list kept a new subscription from
+        // ever appearing (and the other way round).
+        match (subscriptions.items.is_some(), tags.items.is_some()) {
+            (true, false) => {
+                tags = self
+                    .caller
+                    .retrieve_tags(auth_token, &ConditionalGetHeaders::default())
+                    .await?;
+            }
+            (false, true) => {
+                subscriptions = self
+                    .caller
+                    .retrieve_subscriptions(auth_token, &ConditionalGetHeaders::default())
+                    .await?;
+            }
+            _ => {}
+        }
 
         let ReaderAPIListResult {
             items: subscription_items,
@@ -388,8 +407,9 @@ impl InoreaderAccountDelegate {
                 store_conditional_get(account, SYNC_CGET_SUBSCRIPTIONS, &subscription_cget).await?;
                 store_conditional_get(account, SYNC_CGET_TAGS, &tag_cget).await?;
             }
-            // A 304 proves the list is unchanged server-side, so skipping
-            // loses nothing; the next cycle reconciles when a list changes.
+            // Both lists 304 (or a refetch above still came back without
+            // a list): nothing changed server-side, so skipping loses
+            // nothing.
             _ => {
                 tracing::debug!(
                     "inoreader: subscription/tag lists unmodified (304); reconcile skipped"
