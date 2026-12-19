@@ -1130,14 +1130,7 @@ impl ViaductWindow {
         if self.select_unread_in_timeline(dir) {
             return;
         }
-        let showing_search = self
-            .imp()
-            .timeline_view
-            .get()
-            .store()
-            .item(0)
-            .and_downcast::<ArticleNode>()
-            .is_some_and(|n| n.snippet().is_some());
+        let showing_search = self.imp().timeline_view.get().is_searching();
         if dir == Direction::Next && !showing_search {
             self.imp().pending_first_unread.set(true);
             if !self.imp().sidebar_view.get().select_next_unread_feed() {
@@ -1329,12 +1322,11 @@ impl ViaductWindow {
             move |a: &crate::models::Article| older_than.is_none_or(|c| is_older_than(a, c));
         let store = self.imp().timeline_view.get().store();
         let mut ids: Vec<String> = Vec::new();
-        let mut showing_search = false;
+        let showing_search = self.imp().timeline_view.get().is_searching();
         for i in 0..store.n_items() {
             let Some(node) = store.item(i).and_downcast::<ArticleNode>() else {
                 continue;
             };
-            showing_search |= node.snippet().is_some();
             if let Some(article) = node.article()
                 && !node.is_read()
                 && wanted(&article)
@@ -2530,12 +2522,7 @@ impl ViaductWindow {
     pub fn reload_current_timeline(&self) {
         let imp = self.imp();
         let timeline = imp.timeline_view.get();
-        let store = timeline.store();
-        let showing_search = store
-            .item(0)
-            .and_downcast::<ArticleNode>()
-            .is_some_and(|n| n.snippet().is_some());
-        if showing_search {
+        if timeline.is_searching() {
             timeline.refresh_statuses(self.account());
             return;
         }

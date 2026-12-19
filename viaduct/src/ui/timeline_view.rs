@@ -381,6 +381,15 @@ impl TimelineView {
         self.imp().search_bar.is_search_mode()
     }
 
+    /// Whether the timeline is in search mode with a query typed, even
+    /// one that matched nothing. Mark All as Read and the post-refresh
+    /// reload go by this, not by whether the rows carry snippets: an empty
+    /// result has no rows to tell from, so a search that matched nothing
+    /// was taken for the feed's own list.
+    pub fn is_searching(&self) -> bool {
+        self.search_active() && !self.imp().search_entry.text().trim().is_empty()
+    }
+
     /// Pull keyboard focus into the search entry. Called by the window's
     /// `act_focus_search` (Ctrl+F) after activating the search button.
     pub fn focus_search_entry(&self) {
