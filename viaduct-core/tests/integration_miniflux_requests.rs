@@ -54,3 +54,55 @@ async fn api_token_goes_in_x_auth_token() {
     );
     assert!(!headers.contains("authorization:"), "{headers}");
 }
+
+#[test]
+fn debug_output_hides_the_secret() {
+    let token = format!("{:?}", api_token());
+    assert!(!token.contains("synthetic-token"), "{token}");
+    let basic = format!(
+        "{:?}",
+        MinifluxCredentials::Basic {
+            username: "reader".into(),
+            password: "synthetic-password".into(),
+        }
+    );
+    assert!(!basic.contains("synthetic-password"), "{basic}");
+}
+
+#[tokio::test]
+async fn token_is_not_sent_to_another_host_on_redirect() {
+    // The second server stands in for another host (another port is
+    // another origin); the redirect must not take the token there.
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_addr = other.local_addr().unwrap();
+    let other_task = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_millis(800), other.accept())
+            .await
+            .is_ok()
+    });
+
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", first.local_addr().unwrap())).unwrap();
+    let first_task = tokio::spawn(async move {
+        let (mut socket, _) = first.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let reply = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{other_addr}/v1/entries/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let result = MinifluxAPICaller::new()
+        .retrieve_entry(&url, &api_token(), 1)
+        .await;
+    first_task.await.unwrap();
+    let other_contacted = other_task.await.unwrap();
+    assert!(!other_contacted, "the redirect reached the other host");
+    assert!(!matches!(result, Ok(Some(_))));
+}

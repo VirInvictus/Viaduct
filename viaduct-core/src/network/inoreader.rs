@@ -21,10 +21,20 @@ use url::Url;
 /// 4. Empty strings: every call 403s until one of the above exists.
 ///
 /// A registration is free at <https://www.inoreader.com/developers/>.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InoreaderAppCredentials {
     pub app_id: String,
     pub app_key: String,
+}
+
+/// Debug output shows the app id but never the key.
+impl std::fmt::Debug for InoreaderAppCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InoreaderAppCredentials")
+            .field("app_id", &self.app_id)
+            .field("app_key", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -432,10 +442,19 @@ pub struct ReaderAPICaller {
     usage_limits: tokio::sync::RwLock<Option<ReaderAPIUsageLimits>>,
 }
 
+/// The `Authorization` value for a ClientLogin token, marked sensitive
+/// so HTTP debug output doesn't print it.
+fn google_login(auth_token: &str) -> reqwest::header::HeaderValue {
+    let text = format!("GoogleLogin auth={auth_token}");
+    crate::network::http::sensitive_header(&text)
+        .unwrap_or_else(|| reqwest::header::HeaderValue::from_static("GoogleLogin auth="))
+}
+
 impl ReaderAPICaller {
     pub fn new(variant: ReaderAPIVariant) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::network::http::build_api_client()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             variant,
             access_token: tokio::sync::RwLock::new(None),
             usage_limits: tokio::sync::RwLock::new(None),
@@ -467,7 +486,10 @@ impl ReaderAPICaller {
             // build-time env → empty); see inoreader_app_credentials.
             let creds = inoreader_app_credentials();
             request = request.header("AppId", creds.app_id);
-            request = request.header("AppKey", creds.app_key);
+            request = match crate::network::http::sensitive_header(&creds.app_key) {
+                Some(value) => request.header("AppKey", value),
+                None => request.header("AppKey", creds.app_key),
+            };
         }
         request
     }
@@ -528,7 +550,7 @@ impl ReaderAPICaller {
         let mut request = self
             .client
             .get(url)
-            .header("Authorization", format!("GoogleLogin auth={}", auth_token));
+            .header("Authorization", google_login(auth_token));
 
         request = self.add_variant_headers(request);
 
@@ -611,7 +633,7 @@ impl ReaderAPICaller {
             .client
             .get(url)
             .query(&[("output", "json")])
-            .header("Authorization", format!("GoogleLogin auth={}", auth_token));
+            .header("Authorization", google_login(auth_token));
 
         let request = apply_conditional_get(request, conditional_get);
         let request = self.add_variant_headers(request);
@@ -658,7 +680,7 @@ impl ReaderAPICaller {
             .client
             .get(url)
             .query(&[("output", "json")])
-            .header("Authorization", format!("GoogleLogin auth={}", auth_token));
+            .header("Authorization", google_login(auth_token));
 
         let request = if self.variant == ReaderAPIVariant::Inoreader {
             request.query(&[("types", "1")])
@@ -711,7 +733,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&[("T", token), ("quickadd", url.to_string())]);
                 self.add_variant_headers(request)
             })
@@ -748,7 +770,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&[
                         ("T", token),
                         ("s", subscription_id.to_string()),
@@ -798,7 +820,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -868,7 +890,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&[
                         ("T", token),
                         ("s", format!("user/-/label/{}", old_name)),
@@ -895,7 +917,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&[("T", token), ("s", folder_external_id.to_string())]);
                 self.add_variant_headers(request)
             })
@@ -939,7 +961,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -1003,7 +1025,7 @@ impl ReaderAPICaller {
                 .client
                 .get(url)
                 .query(&query)
-                .header("Authorization", format!("GoogleLogin auth={}", auth_token));
+                .header("Authorization", google_login(auth_token));
 
             request = self.add_variant_headers(request);
 
@@ -1069,7 +1091,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+                    .header("Authorization", google_login(auth_token))
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -1091,7 +1113,7 @@ impl ReaderAPICaller {
         let mut request = self
             .client
             .post(endpoint)
-            .header("Authorization", format!("GoogleLogin auth={}", auth_token))
+            .header("Authorization", google_login(auth_token))
             .header("Content-Type", "text/xml")
             .body(opml_data.to_vec());
 
@@ -1111,6 +1133,18 @@ impl ReaderAPICaller {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn app_credentials_debug_hides_the_key() {
+        let creds = InoreaderAppCredentials {
+            app_id: "1000".into(),
+            app_key: "synthetic-key".into(),
+        };
+        let shown = format!("{creds:?}");
+        assert!(shown.contains("1000"));
+        assert!(!shown.contains("synthetic-key"), "{shown}");
+    }
+
     use super::*;
 
     #[test]

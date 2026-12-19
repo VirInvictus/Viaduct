@@ -12,7 +12,7 @@
 // arrives as explicit parameters — the delegate owns the version state.
 
 use crate::error::{NetworkError, Result, ViaductError};
-use crate::network::http::{build_default_client, read_error_body_excerpt};
+use crate::network::http::{build_api_client, read_error_body_excerpt, sensitive_header};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
@@ -46,7 +46,7 @@ const FEED_ALREADY_EXISTS_MESSAGE: &str = "already exists";
 /// `.minifluxAPIToken` / `.minifluxBasic` Secrets cases. The API token
 /// is the recommended path; Basic exists for servers/clients that
 /// prefer it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum MinifluxCredentials {
     /// An API token generated in the server's settings page, sent in the
     /// `X-Auth-Token` header, the one Miniflux's API reference documents
@@ -58,10 +58,32 @@ pub enum MinifluxCredentials {
     Basic { username: String, password: String },
 }
 
+/// Debug output names the kind and the username, never the secret.
+impl std::fmt::Debug for MinifluxCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiToken { username, .. } => f
+                .debug_struct("ApiToken")
+                .field("username", username)
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
 impl MinifluxCredentials {
     fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::ApiToken { token, .. } => request.header("X-Auth-Token", token),
+            Self::ApiToken { token, .. } => match sensitive_header(token) {
+                Some(value) => request.header("X-Auth-Token", value),
+                // Not a valid header value: let reqwest report the error.
+                None => request.header("X-Auth-Token", token.as_str()),
+            },
             Self::Basic { username, password } => request.basic_auth(username, Some(password)),
         }
     }
@@ -403,7 +425,7 @@ impl MinifluxAPICaller {
             // Inoreader's factory shares the UA, TLS, and pool config;
             // a Miniflux account talks to exactly one self-hosted host,
             // so the default pool is fine.
-            client: build_default_client().unwrap_or_else(|_| reqwest::Client::new()),
+            client: build_api_client().unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 

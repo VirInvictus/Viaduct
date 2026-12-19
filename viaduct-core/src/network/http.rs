@@ -123,6 +123,41 @@ pub fn build_default_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+/// Client for a sync service's API (Miniflux, Inoreader). Same baseline
+/// as [`build_default_client`], but it follows a redirect only within the
+/// same host and port and never from HTTPS to HTTP: these requests carry
+/// API keys in custom headers (`X-Auth-Token`, `AppKey`) that reqwest's
+/// cross-host header stripping doesn't know about, so a redirect to
+/// another host would have handed it the key.
+pub fn build_api_client() -> Result<Client, reqwest::Error> {
+    client_builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let Some(first) = attempt.previous().first() else {
+                return attempt.follow();
+            };
+            let next = attempt.url();
+            let same_origin = next.host_str() == first.host_str()
+                && next.port_or_known_default() == first.port_or_known_default();
+            let downgrade = first.scheme() == "https" && next.scheme() != "https";
+            if same_origin && !downgrade {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+}
+
+/// A header value that HTTP debug output and logs won't print.
+pub fn sensitive_header(value: &str) -> Option<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(value).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
 /// Builder variant that lets the caller layer on a timeout or other
 /// per-subsystem tweaks before `.build()`. Returns the same baseline
 /// (UA + rustls + gzip + brotli).
