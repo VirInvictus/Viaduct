@@ -100,9 +100,9 @@ const SYNC_CGET_TAGS: &str = "sync-cget-tags";
 /// matched: every local read or star change was dropped instead of sent,
 /// and each reconcile marked every local unread article read, removed
 /// every local star and downloaded the server's unread and starred items
-/// again. The first sync after the change drops the hashed rows (the
-/// reconcile and backfill bring the server's articles back under their
-/// real ids) and sets this flag.
+/// again. The first sync that knows its subscription list drops the
+/// unstarred hashed rows in those feeds (the reconcile and backfill bring
+/// the server's articles back under their real ids) and sets this flag.
 const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
 
 /// `db_info` flag: the Miniflux account's full unread/starred status
@@ -349,20 +349,6 @@ impl InoreaderAccountDelegate {
     /// rate-limit catch can wrap every phase without re-nesting the
     /// steps (NNW wraps `refreshAccount` the same way).
     async fn refresh_all_inner(&self, account: &Arc<Account>, auth_token: &str) -> Result<()> {
-        // 0. One-time move to canonical ids (see `INOREADER_DECIMAL_IDS_KEY`).
-        if account
-            .db_info_get(INOREADER_DECIMAL_IDS_KEY)
-            .await?
-            .is_none()
-        {
-            let removed = account.delete_non_decimal_articles().await?;
-            tracing::info!(
-                removed,
-                "inoreader: dropped articles stored under hashed ids"
-            );
-            account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
-        }
-
         // 1. Sync Folders and Feeds. Both lists ride account-level
         // conditional GET (NNW `e69cb835a`); a 304 skips the reconcile
         // rather than reconciling against a half-present server picture.
@@ -408,6 +394,26 @@ impl InoreaderAccountDelegate {
                 tracing::debug!(
                     "inoreader: subscription/tag lists unmodified (304); reconcile skipped"
                 );
+            }
+        }
+
+        // One-time move to canonical ids (see `INOREADER_DECIMAL_IDS_KEY`),
+        // once the subscription list is known. Only hashed rows in this
+        // account's own feeds go, and starred ones stay, so articles a
+        // local account keeps in the same database are left alone.
+        if account
+            .db_info_get(INOREADER_DECIMAL_IDS_KEY)
+            .await?
+            .is_none()
+        {
+            let feed_ids = crate::database::accounts::opml_feed_ids(&account.load_opml().await?);
+            if !feed_ids.is_empty() {
+                let removed = account.delete_non_decimal_articles(feed_ids).await?;
+                tracing::info!(
+                    removed,
+                    "inoreader: dropped articles stored under hashed ids"
+                );
+                account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
             }
         }
 

@@ -187,9 +187,10 @@ pub enum ArticlesDbOp {
     /// introduced for Miniflux 404 missing-article backfill so server-deleted
     /// entries stop being re-requested forever). Empty input is a no-op.
     DeleteStatuses(Vec<String>, oneshot::Sender<Result<usize>>),
-    /// Drop articles and statuses whose id isn't a decimal sync-service id
-    /// (the old hashed Inoreader rows). Returns the articles removed.
-    DeleteNonDecimalArticles(oneshot::Sender<Result<usize>>),
+    /// Drop articles whose id isn't a decimal sync-service id (the old
+    /// hashed Inoreader rows) in the given feeds, keeping starred ones, and
+    /// their orphaned statuses. Returns the articles removed.
+    DeleteNonDecimalArticles(Vec<String>, oneshot::Sender<Result<usize>>),
     UpsertStatuses(Vec<ArticleStatus>, oneshot::Sender<Result<()>>),
     FetchByFeed(
         String,
@@ -560,8 +561,8 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
             let res = upsert_synced_articles(conn, articles, default_read);
             let _ = reply.send(res);
         }
-        ArticlesDbOp::DeleteNonDecimalArticles(tx) => {
-            let res = delete_non_decimal_articles(conn);
+        ArticlesDbOp::DeleteNonDecimalArticles(feed_ids, tx) => {
+            let res = delete_non_decimal_articles(conn, &feed_ids);
             let _ = tx.send(res);
         }
         ArticlesDbOp::DeleteStatuses(ids, tx) => {
@@ -855,14 +856,28 @@ fn upsert_synced_articles(
 
 /// See `ArticlesDbOp::DeleteNonDecimalArticles`. Sync-service ids are
 /// signed decimal integers; the hashed ids are 32 hex digits.
-fn delete_non_decimal_articles(conn: &mut Connection) -> Result<usize> {
+fn delete_non_decimal_articles(conn: &mut Connection, feed_ids: &[String]) -> Result<usize> {
+    if feed_ids.is_empty() {
+        return Ok(0);
+    }
+    const CHUNK: usize = 500;
     let tx = conn.transaction()?;
-    let removed = tx.execute(
-        "DELETE FROM articles WHERE ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = ''",
-        [],
-    )?;
+    let mut removed = 0;
+    for chunk in feed_ids.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "DELETE FROM articles
+             WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
+               AND feed_id IN ({placeholders})
+               AND article_id NOT IN (SELECT article_id FROM statuses WHERE starred = 1)"
+        );
+        removed += tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
+    }
     tx.execute(
-        "DELETE FROM statuses WHERE ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = ''",
+        "DELETE FROM statuses
+         WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
+           AND starred = 0
+           AND article_id NOT IN (SELECT article_id FROM articles)",
         [],
     )?;
     tx.commit()?;
@@ -3416,35 +3431,54 @@ mod tests {
         assert!(search(&mut conn, "old").unwrap().is_empty());
     }
 
-    /// The one-time Inoreader id move drops hashed rows and keeps rows
-    /// stored under the server's signed decimal ids.
+    /// The one-time Inoreader id move drops hashed rows in the account's
+    /// own feeds and keeps decimal ids, starred rows and other feeds.
     #[test]
     fn delete_non_decimal_articles_keeps_sync_service_ids() {
         let mut conn = in_memory();
         let hashed = article_id_for("feed/https://example.com/", "123");
+        let starred = article_id_for("feed/https://example.com/", "456");
+        let mut local = fts_article(
+            &article_id_for("https://local.example/feed", "g"),
+            "local",
+            "local",
+        );
+        local.feed_id = "https://local.example/feed".to_string();
         batch_insert(
             &mut conn,
             vec![
                 fts_article("1234567890", "kept", "kept"),
                 fts_article("-42", "negative kept", "kept"),
                 fts_article(&hashed, "dropped", "dropped"),
+                fts_article(&starred, "starred kept", "kept"),
+                local,
             ],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES (?1, 0, 1, 0)",
-            [&hashed],
-        )
-        .unwrap();
-        assert_eq!(delete_non_decimal_articles(&mut conn).unwrap(), 1);
+        for (id, star) in [(&hashed, 0), (&starred, 1)] {
+            conn.execute(
+                "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES (?1, 0, ?2, 0)",
+                rusqlite::params![id, star],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            delete_non_decimal_articles(&mut conn, &["feed".to_string()]).unwrap(),
+            1
+        );
         let left: i64 = conn
             .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(left, 2);
-        let statuses: i64 = conn
-            .query_row("SELECT COUNT(*) FROM statuses", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(statuses, 0);
+        assert_eq!(left, 4);
+        let statuses: Vec<String> = conn
+            .prepare("SELECT article_id FROM statuses")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(statuses, vec![starred]);
+        assert_eq!(delete_non_decimal_articles(&mut conn, &[]).unwrap(), 0);
     }
 
     /// A custom Smart Feed's badge counts its unread matches.
