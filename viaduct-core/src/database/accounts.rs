@@ -52,6 +52,10 @@ pub struct Account {
     /// collected by `upsert_synced_articles` until the refresh cycle takes
     /// them for its new-article notifications.
     synced_new_counts: std::sync::Mutex<HashMap<String, usize>>,
+    /// Held by `set_status_flag` from reading the stored statuses to
+    /// writing the new ones, so a read change and a star change made at
+    /// the same time can't each write back the other's old flag.
+    status_flag_lock: tokio::sync::Mutex<()>,
     delegate: Arc<dyn AccountDelegate>,
 }
 
@@ -134,6 +138,7 @@ impl Account {
             opml: tokio::sync::Mutex::new(None),
             opml_path: opml_file_path,
             synced_new_counts: std::sync::Mutex::new(HashMap::new()),
+            status_flag_lock: tokio::sync::Mutex::new(()),
             delegate,
         };
         account.adopt_shared_opml(kind).await;
@@ -339,6 +344,7 @@ impl Account {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let _guard = self.status_flag_lock.lock().await;
         let current = self.fetch_statuses_by_ids(ids.clone()).await?;
         let statuses = status_flag_rows(ids, &current, flag, value);
         let changed: Vec<String> = statuses.iter().map(|s| s.article_id.clone()).collect();
