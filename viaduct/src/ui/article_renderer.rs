@@ -470,7 +470,7 @@ pub const TRANSPARENT_AVATAR_SRC: &str =
 /// `0eacfe05c`, `preparedForOpeningInBrowser`): only http, https, and
 /// mailto leave the app. `file://` and arbitrary custom-scheme links in
 /// feed HTML have no business reaching xdg-open's handler table.
-fn is_openable_url(uri: &str) -> bool {
+pub(crate) fn is_openable_url(uri: &str) -> bool {
     let Some((scheme, _)) = uri.split_once(':') else {
         return false;
     };
@@ -1652,6 +1652,20 @@ fn class_tokens_contain(value: &str, token: &str) -> bool {
     value.split_ascii_whitespace().any(|t| t == token)
 }
 
+/// Resolve relative `src`/`href`/`srcset`/`poster` values (`/a.png`,
+/// `//host/a.png`, `img/a.png`) against the article's address, as NNW does
+/// with its base URL. Without this only absolute images loaded: the
+/// `viaduct-img://` rewrite skips anything not starting with `http`, and
+/// the pane's CSP blocks the relative fetch WebKit would make instead.
+fn resolve_against_article(html: &str, base_uri: Option<&str>) -> String {
+    match base_uri.and_then(|b| url::Url::parse(b).ok()) {
+        Some(base) if matches!(base.scheme(), "http" | "https") => {
+            crate::parser::html_url_resolver::resolving_relative_urls(html, &base)
+        }
+        _ => html.to_string(),
+    }
+}
+
 /// Render an article with the NNW page-wrapper + theme. Two-pass macro
 /// substitution (matches NNW): inner pass fills the article fields into
 /// the theme template; outer pass fills the result, the theme stylesheet,
@@ -1670,8 +1684,9 @@ pub fn render_themed(
     mut subs: ArticleSubstitutions,
     base_uri: Option<&str>,
 ) {
-    subs.body = sanitize_and_rewrite_image_srcs(&remove_instapaper_ignore_elements(
-        &extract_body_fragment(&subs.body),
+    subs.body = sanitize_and_rewrite_image_srcs(&resolve_against_article(
+        &remove_instapaper_ignore_elements(&extract_body_fragment(&subs.body)),
+        base_uri,
     ));
     let title_for_outer = escape_html(&subs.title);
     let inner_subs = subs.into_map();
@@ -1783,6 +1798,31 @@ pub fn render(view: &webkit6::WebView, html: &str, base_uri: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Relative and protocol-relative images resolve against the article's
+    /// address and then go through the image proxy like absolute ones.
+    #[test]
+    fn relative_images_resolve_against_the_article() {
+        let html =
+            r#"<p><img src="/a.png"><img src="//cdn.example.net/b.png"><img src="c.png"></p>"#;
+        let out = sanitize_and_rewrite_image_srcs(&resolve_against_article(
+            html,
+            Some("https://blog.example.com/posts/1"),
+        ));
+        for absolute in [
+            "https://blog.example.com/a.png",
+            "https://cdn.example.net/b.png",
+            "https://blog.example.com/posts/c.png",
+        ] {
+            assert!(
+                out.contains(&encode_image_url(absolute)),
+                "{absolute}: {out}"
+            );
+        }
+        // No usable base: left as it was.
+        assert_eq!(resolve_against_article(html, None), html);
+        assert_eq!(resolve_against_article(html, Some("file:///tmp/x")), html);
+    }
 
     #[test]
     fn openable_urls_allow_http_https_mailto_magnet() {

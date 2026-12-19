@@ -39,6 +39,33 @@ pub async fn store_credentials(account_id: &str, creds: &Credentials) -> Result<
     Ok(())
 }
 
+/// Remove every stored secret for `account_id`. Used when a login of
+/// another kind replaces it, so the two can't both be on file.
+pub async fn delete_credentials(account_id: &str) -> Result<()> {
+    let service = Service::new()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to connect to Secret Service: {}", e))?;
+    let collection = service
+        .default_collection()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to open default collection: {}", e))?;
+
+    let mut attributes = std::collections::HashMap::new();
+    attributes.insert("account-id", account_id);
+    attributes.insert("application", "viaduct");
+
+    let items = collection
+        .search_items(&attributes)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to search secrets: {}", e))?;
+    for item in items {
+        item.delete(None)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to delete secret: {}", e))?;
+    }
+    Ok(())
+}
+
 pub async fn fetch_credentials(account_id: &str) -> Result<Option<Credentials>> {
     let service = Service::new()
         .await

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Viaduct
 Comment=Fast, native RSS reader for Linux
-Exec=viaduct
+Exec=viaduct %U
 Icon=io.github.virinvictus.Viaduct
 Terminal=false
 Type=Application

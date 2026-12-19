@@ -111,6 +111,14 @@ pub(crate) mod imp {
         /// running, so the result is dropped instead of overwriting
         /// the timeline. NNW's `FetchRequestQueue` analog.
         pub selection_fetch_generation: std::cell::Cell<u64>,
+        /// Set while `reload_current_timeline` puts the selection back on
+        /// the article that was already showing, so the selection handler
+        /// neither re-renders it nor runs auto-mark-read again.
+        pub restoring_selection: std::cell::Cell<bool>,
+        /// Set when Next Unread moved the sidebar on to another feed: once
+        /// that feed's timeline and statuses load, its first unread
+        /// article is selected.
+        pub pending_first_unread: std::cell::Cell<bool>,
         /// Phase 20c: once the user presses F9, they own the sidebar's
         /// visibility and width-driven auto-collapse stops touching it.
         pub sidebar_manual_override: std::cell::Cell<bool>,
@@ -610,6 +618,11 @@ impl ViaductWindow {
         let account_for_sidebar = self.account();
         let window_weak_for_sidebar = self.downgrade();
         sidebar_selection.connect_selection_changed(move |sel, _pos, _n| {
+            if let Some(window) = window_weak_for_sidebar.upgrade()
+                && window.imp().sidebar_view.get().is_restoring_selection()
+            {
+                return;
+            }
             let Some(item) = selected_sidebar_item(sel) else {
                 return;
             };
@@ -661,32 +674,8 @@ impl ViaductWindow {
                     item,
                     SidebarItem::SmartFeedGroup | SidebarItem::CustomSmartFeedsGroup
                 );
-                let result: crate::error::Result<Vec<_>> = match item {
-                    SidebarItem::Feed(feed) => {
-                        if current_show_read() {
-                            account.fetch_articles_by_feed(feed.id, sort, limit).await
-                        } else {
-                            account
-                                .fetch_articles_by_feed_filtered(feed.id, sort, limit, false)
-                                .await
-                        }
-                    }
-                    SidebarItem::SmartFeed(name) => match name.as_str() {
-                        "Today" => account.fetch_today_articles(sort, limit).await,
-                        "All Unread" => account.fetch_unread_articles(sort, limit).await,
-                        "Starred" => account.fetch_starred_articles(sort, limit).await,
-                        _ => Ok(Vec::new()),
-                    },
-                    SidebarItem::Folder(folder) => {
-                        fetch_folder_articles(&account, &folder, sort, current_show_read()).await
-                    }
-                    SidebarItem::CustomSmartFeed(sf) => {
-                        account.fetch_smart_feed_articles(sf.rules, sort).await
-                    }
-                    SidebarItem::SmartFeedGroup | SidebarItem::CustomSmartFeedsGroup => {
-                        Ok(Vec::new())
-                    }
-                };
+                let result =
+                    fetch_timeline_articles(&account, item, sort, current_show_read(), limit).await;
                 let fetch_ms = click_at.elapsed().as_millis();
 
                 // Cancel-stale guard: if the user clicked again while
@@ -718,6 +707,15 @@ impl ViaductWindow {
 
                         let populate_at = std::time::Instant::now();
                         timeline.populate(articles);
+                        // Start the new list at the top. GtkListView kept the
+                        // previous list's scroll offset, so after reading an
+                        // article in one feed the next feed opened hundreds
+                        // of rows down.
+                        if count > 0 {
+                            timeline
+                                .list_view()
+                                .scroll_to(0, gtk::ListScrollFlags::NONE, None);
+                        }
                         // A real selection that fetches empty gets the
                         // "nothing fetched yet" state; the generic
                         // "Select a feed" copy would be wrong here.
@@ -727,7 +725,16 @@ impl ViaductWindow {
                         let populate_ms = populate_at.elapsed().as_millis();
 
                         let status_at = std::time::Instant::now();
-                        timeline.refresh_statuses(account.clone());
+                        if window.imp().pending_first_unread.replace(false) {
+                            let weak = window.downgrade();
+                            timeline.refresh_statuses_then(account.clone(), move || {
+                                if let Some(window) = weak.upgrade() {
+                                    window.select_first_unread_after_load();
+                                }
+                            });
+                        } else {
+                            timeline.refresh_statuses(account.clone());
+                        }
                         let status_ms = status_at.elapsed().as_millis();
 
                         let total_ms = click_at.elapsed().as_millis() as u64;
@@ -777,6 +784,9 @@ impl ViaductWindow {
             let Some(window) = window_weak_for_article.upgrade() else {
                 return;
             };
+            if window.imp().restoring_selection.get() {
+                return;
+            }
             let Some((node, article)) = window.selected_article() else {
                 return;
             };
@@ -885,14 +895,7 @@ impl ViaductWindow {
             // sidebar's unread totals can re-fetch. The DB upsert is async
             // and the sidebar refresh follows it.
             if !node.is_read() {
-                node.set_status(true, node.is_starred());
-                let status = crate::models::ArticleStatus {
-                    article_id: article.article_id.clone(),
-                    read: true,
-                    starred: node.is_starred(),
-                    date_arrived: chrono::Utc::now(),
-                };
-                window.upsert_and_refresh(vec![status], "auto-mark-read upsert failed");
+                window.set_read_ids(vec![article.article_id.clone()], true);
             }
 
             // Async-resolve the feed's readerViewAlwaysEnabled preference
@@ -901,8 +904,19 @@ impl ViaductWindow {
             // and kicks off the readability extraction).
             let account = account_for_article.clone();
             let window_weak = window_weak_for_article.clone();
+            let requested_id = article.article_id.clone();
             glib::spawn_future_local(async move {
                 let settings = account.fetch_feed_settings(feed_id).await.ok().flatten();
+                // Applied only if this article is still the one showing:
+                // pressing j during the lookup used to give the next
+                // article this feed's Reader View default and icon.
+                let still_selected = window_weak
+                    .upgrade()
+                    .and_then(|w| w.selected_article())
+                    .is_some_and(|(_, a)| a.article_id == requested_id);
+                if !still_selected {
+                    return;
+                }
                 let auto = settings
                     .as_ref()
                     .map(|s| s.reader_view_always_enabled)
@@ -1053,33 +1067,10 @@ impl ViaductWindow {
     /// advance, a standing known limitation (see act_smart_read).
     #[allow(dead_code)]
     fn mark_current_read_then_advance(&self) {
-        let imp = self.imp();
-        let selection = imp.timeline_view.get().selection();
-        if let Some(item) = selection.selected_item()
-            && let Some(node) = item.downcast_ref::<ArticleNode>()
+        if let Some((node, article)) = self.selected_article()
             && !node.is_read()
-            && let Some(article) = node.article()
         {
-            // Optimistic local update so next-unread sees the flip
-            // immediately, without waiting for the DB round-trip.
-            node.set_status(true, node.is_starred());
-            let status = crate::models::ArticleStatus {
-                article_id: article.article_id,
-                read: true,
-                starred: node.is_starred(),
-                date_arrived: chrono::Utc::now(),
-            };
-            let account = self.account();
-            let window_weak = self.downgrade();
-            glib::spawn_future_local(async move {
-                if let Err(e) = account.upsert_statuses(vec![status]).await {
-                    tracing::warn!(?e, "smart-read: upsert_statuses failed");
-                    return;
-                }
-                if let Some(window) = window_weak.upgrade() {
-                    window.refresh_unread_counts();
-                }
-            });
+            self.set_read_ids(vec![article.article_id], true);
         }
         self.advance_unread(Direction::Next);
     }
@@ -1130,15 +1121,45 @@ impl ViaductWindow {
     }
 
     /// Move the timeline selection to the next (or previous) unread row.
-    /// If no unread article exists in the requested direction, the selection
-    /// doesn't move — matching NNW's behavior of no-op at the boundary.
+    /// Past the last unread row, Next goes on to the next feed in the
+    /// sidebar with unread articles and selects its first unread one, as
+    /// NNW's Next Unread does (it used to stop at the end of the feed, so
+    /// `n` and `l` stranded the reader there). Previous stays put at the
+    /// boundary, like NNW.
     fn advance_unread(&self, dir: Direction) {
+        if self.select_unread_in_timeline(dir) {
+            return;
+        }
+        let showing_search = self.imp().timeline_view.get().is_searching();
+        if dir == Direction::Next && !showing_search {
+            self.imp().pending_first_unread.set(true);
+            if !self.imp().sidebar_view.get().select_next_unread_feed() {
+                self.imp().pending_first_unread.set(false);
+            }
+        }
+    }
+
+    /// Select the first unread row of a timeline that was just loaded for
+    /// Next Unread. Never moves on to another feed, so stale badge counts
+    /// can't send it round the sidebar.
+    fn select_first_unread_after_load(&self) {
+        self.imp()
+            .timeline_view
+            .get()
+            .selection()
+            .set_selected(gtk::INVALID_LIST_POSITION);
+        self.select_unread_in_timeline(Direction::Next);
+    }
+
+    /// The timeline half of `advance_unread`: returns false when no unread
+    /// row exists in that direction.
+    fn select_unread_in_timeline(&self, dir: Direction) -> bool {
         let imp = self.imp();
         let store = imp.timeline_view.get().store();
         let selection = imp.timeline_view.get().selection();
         let n = store.n_items();
         if n == 0 {
-            return;
+            return false;
         }
         let current = selection.selected();
         let start_ix: i64 = match (dir, current) {
@@ -1175,47 +1196,70 @@ impl ViaductWindow {
                 // captured on the WebView too, so j/k/n/Down/Up still work
                 // from there.
                 self.act_focus_article();
-                return;
+                return true;
             }
             i += step;
         }
+        false
     }
     pub(crate) fn act_toggle_read(&self) {
-        self.apply_status_to_current(|node| {
-            let new_read = !node.is_read();
-            (new_read, node.is_starred())
-        });
+        let Some((node, article)) = self.selected_article() else {
+            return;
+        };
+        self.set_read_ids(vec![article.article_id], !node.is_read());
     }
 
     /// Port of NNW `markUnreadAndGoToNextUnread:` (Shift+M in our binding).
     pub(crate) fn act_mark_unread_advance(&self) {
-        self.apply_status_to_current(|node| (false, node.is_starred()));
+        if let Some((_, article)) = self.selected_article() {
+            self.set_read_ids(vec![article.article_id], false);
+        }
         self.advance_unread(Direction::Next);
     }
 
     pub(crate) fn act_toggle_star(&self) {
-        self.apply_status_to_current(|node| (node.is_read(), !node.is_starred()));
+        let Some((node, article)) = self.selected_article() else {
+            return;
+        };
+        let starred = !node.is_starred();
+        node.set_starred(starred);
+        let account = self.account();
+        let window_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            if let Err(e) = account
+                .set_articles_starred(vec![article.article_id], starred)
+                .await
+            {
+                tracing::warn!(?e, "star update failed");
+                return;
+            }
+            if let Some(window) = window_weak.upgrade() {
+                window.refresh_unread_counts();
+            }
+        });
     }
 
     pub(crate) fn act_mark_all_read(&self) {
-        self.mark_read_in_range(0, None);
+        self.mark_timeline_read(None);
     }
 
     pub(crate) fn act_mark_all_read_advance(&self) {
-        self.mark_read_in_range(0, None);
+        self.mark_timeline_read(None);
         self.advance_unread(Direction::Next);
     }
 
-    /// "Older" = rows below the current selection in the date-desc timeline.
-    /// Matches NNW `markOlderArticlesAsRead:`.
+    /// Port of NNW `markOlderArticlesAsRead:`: marks every article in the
+    /// timeline published before the selected one. It compares dates, as
+    /// NNW does, so it works in any sort order; marking the rows below the
+    /// selection marked the newer articles when sorted oldest first.
     pub(crate) fn act_mark_older_read(&self) {
-        let imp = self.imp();
-        let selection = imp.timeline_view.get().selection();
-        let cur = selection.selected();
-        if cur == gtk::INVALID_LIST_POSITION {
+        let Some((_, article)) = self.selected_article() else {
             return;
-        }
-        self.mark_read_in_range(cur + 1, None);
+        };
+        let Some(cutoff) = article_age_key(&article) else {
+            return;
+        };
+        self.mark_timeline_read(Some(cutoff));
     }
 
     /// The currently-selected timeline article, decoded from the selection.
@@ -1227,38 +1271,36 @@ impl ViaductWindow {
         Some((node.clone(), article))
     }
 
-    /// Applies a per-status change to the currently-selected article, both
-    /// locally (on the ArticleNode for immediate UI response) and in the DB.
-    fn apply_status_to_current<F>(&self, change: F)
-    where
-        F: FnOnce(&ArticleNode) -> (bool, bool),
-    {
-        let Some((node, article)) = self.selected_article() else {
-            return;
-        };
-        let (read, starred) = change(&node);
-        node.set_status(read, starred);
-        let status = crate::models::ArticleStatus {
-            article_id: article.article_id,
-            read,
-            starred,
-            date_arrived: chrono::Utc::now(),
-        };
-        self.upsert_and_refresh(vec![status], "status upsert failed");
+    /// The sidebar row whose articles the timeline shows, if any.
+    fn current_sidebar_item(&self) -> Option<SidebarItem> {
+        let model = self.imp().sidebar_view.get().list_view().model()?;
+        let sel = model.downcast_ref::<gtk::SingleSelection>()?;
+        selected_sidebar_item(sel)
     }
 
-    /// Persist `statuses` through the single-writer DB, then refresh the
-    /// sidebar's unread counts on success. `context` labels the failure log.
-    fn upsert_and_refresh(
-        &self,
-        statuses: Vec<crate::models::ArticleStatus>,
-        context: &'static str,
-    ) {
+    /// Set the read flag on `ids`: flips any loaded rows at once, then
+    /// writes through `Account::set_articles_read`, which keeps each
+    /// article's stored star (a row's own star may still be the
+    /// placeholder from before its status loaded).
+    fn set_read_ids(&self, ids: Vec<String>, read: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let store = self.imp().timeline_view.get().store();
+        for i in 0..store.n_items() {
+            if let Some(node) = store.item(i).and_downcast::<ArticleNode>()
+                && let Some(article) = node.article()
+                && wanted.contains(article.article_id.as_str())
+            {
+                node.set_read(read);
+            }
+        }
         let account = self.account();
         let window_weak = self.downgrade();
         glib::spawn_future_local(async move {
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "{context}");
+            if let Err(e) = account.set_articles_read(ids, read).await {
+                tracing::warn!(?e, "read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
@@ -1267,38 +1309,68 @@ impl ViaductWindow {
         });
     }
 
-    /// Mark every not-yet-read article in `[start, end)` of the timeline store
-    /// as read, in one DB batch. `end=None` means through the end of the list.
-    fn mark_read_in_range(&self, start: u32, end: Option<u32>) {
-        let imp = self.imp();
-        let store = imp.timeline_view.get().store();
-        let n = store.n_items();
-        let end = end.unwrap_or(n).min(n);
-        let now = chrono::Utc::now();
-        let mut statuses: Vec<crate::models::ArticleStatus> = Vec::new();
-        for i in start..end {
-            let Some(item) = store.item(i) else { continue };
-            let Some(node) = item.downcast_ref::<ArticleNode>() else {
+    /// Mark the timeline's unread articles read: all of them, or with
+    /// `older_than` only those published before it.
+    ///
+    /// The loaded rows flip at once. Outside a search the whole source is
+    /// then re-fetched without the 1,000-row display cap and marked too, so
+    /// Mark All as Read on a feed with more unread articles than the
+    /// timeline shows no longer leaves the rest unread. Search results are
+    /// marked as shown.
+    fn mark_timeline_read(&self, older_than: Option<chrono::DateTime<chrono::Utc>>) {
+        let wanted =
+            move |a: &crate::models::Article| older_than.is_none_or(|c| is_older_than(a, c));
+        let store = self.imp().timeline_view.get().store();
+        let mut ids: Vec<String> = Vec::new();
+        let showing_search = self.imp().timeline_view.get().is_searching();
+        for i in 0..store.n_items() {
+            let Some(node) = store.item(i).and_downcast::<ArticleNode>() else {
                 continue;
             };
-            if node.is_read() {
-                continue;
+            if let Some(article) = node.article()
+                && !node.is_read()
+                && wanted(&article)
+            {
+                ids.push(article.article_id);
             }
-            let Some(article) = node.article() else {
-                continue;
-            };
-            node.set_status(true, node.is_starred());
-            statuses.push(crate::models::ArticleStatus {
-                article_id: article.article_id,
-                read: true,
-                starred: node.is_starred(),
-                date_arrived: now,
-            });
         }
-        if statuses.is_empty() {
+        let source = if showing_search {
+            None
+        } else {
+            self.current_sidebar_item()
+        };
+        let Some(item) = source else {
+            self.set_read_ids(ids, true);
             return;
+        };
+        for i in 0..store.n_items() {
+            if let Some(node) = store.item(i).and_downcast::<ArticleNode>()
+                && let Some(article) = node.article()
+                && wanted(&article)
+            {
+                node.set_read(true);
+            }
         }
-        self.upsert_and_refresh(statuses, "bulk read upsert failed");
+        let account = self.account();
+        let window_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let sort = current_timeline_sort();
+            match fetch_timeline_articles(&account, item, sort, false, 0).await {
+                Ok(all) => ids.extend(
+                    all.iter()
+                        .filter(|a| wanted(a))
+                        .map(|a| a.article_id.clone()),
+                ),
+                Err(e) => tracing::warn!(?e, "mark read: full timeline fetch failed"),
+            }
+            if let Err(e) = account.set_articles_read(ids, true).await {
+                tracing::warn!(?e, "bulk read update failed");
+                return;
+            }
+            if let Some(window) = window_weak.upgrade() {
+                window.refresh_unread_counts();
+            }
+        });
     }
     pub(crate) fn act_open_in_browser(&self) {
         let Some((_, article)) = self.selected_article() else {
@@ -1309,6 +1381,13 @@ impl ViaductWindow {
         let Some(url) = article.external_url.or(article.url) else {
             return;
         };
+        // Same scheme gate as a link clicked in the article body: a feed
+        // can set an item's link to file:// or a custom scheme.
+        if !crate::ui::article_renderer::is_openable_url(&url) {
+            tracing::warn!(%url, "refusing to open a non-web article link");
+            self.show_toast("This article's link can't be opened");
+            return;
+        }
         if let Err(e) = gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>) {
             tracing::warn!(%url, ?e, "failed to launch default browser");
         }
@@ -1825,7 +1904,10 @@ impl ViaductWindow {
         let group = crate::ui::rows::group(None, None);
         let (notif_row, notif_switch) = crate::ui::rows::switch_row(
             "New article notifications",
-            Some("Show a desktop notification when this feed has new articles."),
+            Some(
+                "Show a desktop notification when this feed has new articles. Needs New \
+                 article notifications on in Preferences.",
+            ),
         );
         let (reader_row, reader_switch) = crate::ui::rows::switch_row(
             "Always use Reader View",
@@ -1925,22 +2007,9 @@ impl ViaductWindow {
                     return;
                 }
             };
-            // Pull the current statuses so stars survive: upsert_statuses
-            // overwrites every column on conflict.
-            let ids: Vec<String> = articles.iter().map(|a| a.article_id.clone()).collect();
-            let current = match account.fetch_statuses_by_ids(ids).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(?e, "mark-feed-read: fetch_statuses_by_ids failed");
-                    return;
-                }
-            };
-            let statuses = crate::database::articles::mark_read_statuses(articles, &current);
-            if statuses.is_empty() {
-                return;
-            }
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "mark-feed-read: upsert_statuses failed");
+            let ids: Vec<String> = articles.into_iter().map(|a| a.article_id).collect();
+            if let Err(e) = account.set_articles_read(ids, true).await {
+                tracing::warn!(?e, "mark-feed-read: read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
@@ -1970,22 +2039,9 @@ impl ViaductWindow {
                     }
                 }
             }
-            // Pull the current statuses so stars survive: upsert_statuses
-            // overwrites every column on conflict.
-            let ids: Vec<String> = articles.iter().map(|a| a.article_id.clone()).collect();
-            let current = match account.fetch_statuses_by_ids(ids).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(?e, "mark-folder-read: fetch_statuses_by_ids failed");
-                    return;
-                }
-            };
-            let statuses = crate::database::articles::mark_read_statuses(articles, &current);
-            if statuses.is_empty() {
-                return;
-            }
-            if let Err(e) = account.upsert_statuses(statuses).await {
-                tracing::warn!(?e, "mark-folder-read: upsert_statuses failed");
+            let ids: Vec<String> = articles.into_iter().map(|a| a.article_id).collect();
+            if let Err(e) = account.set_articles_read(ids, true).await {
+                tracing::warn!(?e, "mark-folder-read: read update failed");
                 return;
             }
             if let Some(window) = window_weak.upgrade() {
@@ -2016,6 +2072,11 @@ impl ViaductWindow {
         let Some(att) = article.attachments.first() else {
             return;
         };
+        if !crate::ui::article_renderer::is_openable_url(&att.url) {
+            tracing::warn!(url = %att.url, "refusing to open a non-web enclosure");
+            self.show_toast("This enclosure's link can't be opened");
+            return;
+        }
         if let Err(e) =
             gio::AppInfo::launch_default_for_uri(&att.url, None::<&gio::AppLaunchContext>)
         {
@@ -2167,6 +2228,9 @@ impl ViaductWindow {
                         .sidebar_view
                         .get()
                         .apply_custom_smart_feeds(feeds);
+                    // The rebuilt rows start with no badges; without this
+                    // every count stayed blank until the next refresh.
+                    window.refresh_unread_counts();
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(?e, "list_smart_feeds failed");
@@ -2448,54 +2512,66 @@ impl ViaductWindow {
     /// articles appear without the user needing to click around the sidebar.
     /// No-op when nothing is selected. Public so `main.rs build_ui` can
     /// repopulate after re-summoning the window from background mode.
+    ///
+    /// The selected article stays selected (and stays in the list even if
+    /// Show Read is off and it has been read since), so a refresh no longer
+    /// clears the selection, strands `s`/`b`/`j` and leaves a stale article
+    /// in the pane. While search results are showing they are kept and only
+    /// their statuses are refreshed; a refresh used to swap them for the
+    /// feed's list.
     pub fn reload_current_timeline(&self) {
         let imp = self.imp();
-        let Some(model) = imp.sidebar_view.get().list_view().model() else {
+        let timeline = imp.timeline_view.get();
+        if timeline.is_searching() {
+            timeline.refresh_statuses(self.account());
+            return;
+        }
+        let Some(item) = self.current_sidebar_item() else {
             return;
         };
-        let Some(sel) = model.downcast_ref::<gtk::SingleSelection>() else {
-            return;
-        };
-        let Some(item) = selected_sidebar_item(sel) else {
-            return;
-        };
+        let previous = self
+            .selected_article()
+            .map(|(_, article)| (article, timeline.selection().selected()));
+        // Dropped if the user picks another sidebar row meanwhile, like the
+        // selection handler's own fetch.
+        let generation = imp.selection_fetch_generation.get();
         let account = self.account();
         let weak_window = self.downgrade();
         glib::spawn_future_local(async move {
             let sort = current_timeline_sort();
             let limit = crate::database::articles::TIMELINE_FETCH_LIMIT;
             let show_read = current_show_read();
-            let result: crate::error::Result<Vec<_>> = match item {
-                SidebarItem::Feed(feed) => {
-                    if show_read {
-                        account.fetch_articles_by_feed(feed.id, sort, limit).await
-                    } else {
-                        account
-                            .fetch_articles_by_feed_filtered(feed.id, sort, limit, false)
-                            .await
-                    }
-                }
-                SidebarItem::SmartFeed(name) => match name.as_str() {
-                    "Today" => account.fetch_today_articles(sort, limit).await,
-                    "All Unread" => account.fetch_unread_articles(sort, limit).await,
-                    "Starred" => account.fetch_starred_articles(sort, limit).await,
-                    _ => Ok(Vec::new()),
-                },
-                SidebarItem::Folder(folder) => {
-                    fetch_folder_articles(&account, &folder, sort, show_read).await
-                }
-                SidebarItem::CustomSmartFeed(sf) => {
-                    account.fetch_smart_feed_articles(sf.rules, sort).await
-                }
-                SidebarItem::SmartFeedGroup | SidebarItem::CustomSmartFeedsGroup => Ok(Vec::new()),
+            let result = fetch_timeline_articles(&account, item, sort, show_read, limit).await;
+            let Some(window) = weak_window.upgrade() else {
+                return;
             };
+            if window.imp().selection_fetch_generation.get() != generation {
+                return;
+            }
             match result {
-                Ok(articles) => {
-                    if let Some(window) = weak_window.upgrade() {
-                        let timeline = window.imp().timeline_view.get();
-                        timeline.populate(articles);
-                        timeline.refresh_statuses(account.clone());
+                Ok(mut articles) => {
+                    let keep_id = previous.map(|(article, index)| {
+                        let id = article.article_id.clone();
+                        if !articles.iter().any(|a| a.article_id == id) {
+                            let at = (index as usize).min(articles.len());
+                            articles.insert(at, article);
+                        }
+                        id
+                    });
+                    let timeline = window.imp().timeline_view.get();
+                    timeline.populate(articles);
+                    if let Some(id) = keep_id {
+                        window.imp().restoring_selection.set(true);
+                        window.select_timeline_article_by_id(&id);
+                        window.imp().restoring_selection.set(false);
+                        let pos = timeline.selection().selected();
+                        if pos != gtk::INVALID_LIST_POSITION {
+                            timeline
+                                .list_view()
+                                .scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+                        }
                     }
+                    timeline.refresh_statuses(account.clone());
                 }
                 Err(e) => tracing::warn!(?e, "reload_current_timeline failed"),
             }
@@ -2609,7 +2685,7 @@ impl ViaductWindow {
 }
 
 /// v2.6.25 — RFC 3986 unreserved-set encoder used by share targets
-/// (Pocket / Instapaper / mailto). Reuses the encoder already vetted
+/// (Instapaper / mailto). Reuses the encoder already vetted
 /// for the `viaduct-img://` scheme.
 fn percent_encode_uri_component(input: &str) -> String {
     crate::ui::article_renderer::percent_encode(input)
@@ -2644,7 +2720,7 @@ fn current_show_read() -> bool {
         .unwrap_or(true)
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum Direction {
     Next,
     Prev,
@@ -2747,6 +2823,52 @@ fn sidebar_item_label(item: &SidebarItem) -> String {
     }
 }
 
+/// The articles behind one sidebar row, newest `limit` first (`0` = all).
+/// Shared by the selection handler, `reload_current_timeline` and the
+/// mark-read actions, so all three agree on what a row's timeline holds.
+async fn fetch_timeline_articles(
+    account: &std::sync::Arc<Account>,
+    item: SidebarItem,
+    sort: crate::database::articles::SortOrder,
+    show_read: bool,
+    limit: i64,
+) -> crate::error::Result<Vec<crate::models::Article>> {
+    match item {
+        SidebarItem::Feed(feed) => {
+            if show_read {
+                account.fetch_articles_by_feed(feed.id, sort, limit).await
+            } else {
+                account
+                    .fetch_articles_by_feed_filtered(feed.id, sort, limit, false)
+                    .await
+            }
+        }
+        SidebarItem::SmartFeed(name) => match name.as_str() {
+            "Today" => account.fetch_today_articles(sort, limit).await,
+            "All Unread" => account.fetch_unread_articles(sort, limit).await,
+            "Starred" => account.fetch_starred_articles(sort, limit).await,
+            _ => Ok(Vec::new()),
+        },
+        SidebarItem::Folder(folder) => {
+            fetch_folder_articles(account, &folder, sort, show_read, limit).await
+        }
+        SidebarItem::CustomSmartFeed(sf) => account.fetch_smart_feed_articles(sf.rules, sort).await,
+        SidebarItem::SmartFeedGroup | SidebarItem::CustomSmartFeedsGroup => Ok(Vec::new()),
+    }
+}
+
+/// The date Mark Older as Read compares, NNW's `logicalDatePublished`
+/// minus the arrival-date fallback (articles don't carry it here).
+fn article_age_key(article: &crate::models::Article) -> Option<chrono::DateTime<chrono::Utc>> {
+    article.date_published.or(article.date_modified)
+}
+
+/// Whether Mark Older as Read should mark `article`: strictly older than
+/// `cutoff`. Undated articles are left alone, since their age is unknown.
+fn is_older_than(article: &crate::models::Article, cutoff: chrono::DateTime<chrono::Utc>) -> bool {
+    article_age_key(article).is_some_and(|d| d < cutoff)
+}
+
 /// Port of NNW's folder-as-article-source behavior: a folder row in the
 /// sidebar yields the union of articles across its contained feeds, sorted
 /// newest-first. For port-first MVP we fan out N fetches in parallel and
@@ -2758,6 +2880,7 @@ async fn fetch_folder_articles(
     folder: &crate::models::Folder,
     sort: crate::database::articles::SortOrder,
     include_read: bool,
+    limit: i64,
 ) -> crate::error::Result<Vec<crate::models::Article>> {
     if folder.feeds.is_empty() {
         return Ok(Vec::new());
@@ -2770,21 +2893,47 @@ async fn fetch_folder_articles(
     // chunk sort internally per `SortOrder`, so no second pass needed.
     let feed_ids: Vec<String> = folder.feeds.iter().map(|f| f.id.clone()).collect();
     if include_read {
-        account
-            .fetch_articles_by_feeds(
-                feed_ids,
-                sort,
-                crate::database::articles::TIMELINE_FETCH_LIMIT,
-            )
-            .await
+        account.fetch_articles_by_feeds(feed_ids, sort, limit).await
     } else {
         account
-            .fetch_articles_by_feeds_filtered(
-                feed_ids,
-                sort,
-                crate::database::articles::TIMELINE_FETCH_LIMIT,
-                false,
-            )
+            .fetch_articles_by_feeds_filtered(feed_ids, sort, limit, false)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dated(published: Option<i64>, modified: Option<i64>) -> crate::models::Article {
+        let at = |t: i64| chrono::DateTime::from_timestamp(t, 0);
+        crate::models::Article {
+            article_id: "id".into(),
+            feed_id: "feed".into(),
+            title: None,
+            content_html: None,
+            content_text: None,
+            url: None,
+            external_url: None,
+            summary: None,
+            image_url: None,
+            date_published: published.and_then(at),
+            date_modified: modified.and_then(at),
+            authors: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Mark Older as Read compares dates, whatever the sort order: older
+    /// articles qualify; the selected one, newer ones and undated ones
+    /// don't; the modified date stands in for a missing published one.
+    #[test]
+    fn mark_older_compares_dates() {
+        let cutoff = chrono::DateTime::from_timestamp(1_000, 0).unwrap();
+        assert!(is_older_than(&dated(Some(999), None), cutoff));
+        assert!(!is_older_than(&dated(Some(1_000), None), cutoff));
+        assert!(!is_older_than(&dated(Some(2_000), None), cutoff));
+        assert!(!is_older_than(&dated(None, None), cutoff));
+        assert!(is_older_than(&dated(None, Some(500)), cutoff));
     }
 }
