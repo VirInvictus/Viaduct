@@ -173,6 +173,12 @@ Licensed under the MIT License. See LICENSE in the project root for details.
                 <property name="accelerator">&lt;Ctrl&gt;question</property>
               </object>
             </child>
+            <child>
+              <object class="GtkShortcutsShortcut">
+                <property name="title" translatable="yes">Quit</property>
+                <property name="accelerator">&lt;Ctrl&gt;q</property>
+              </object>
+            </child>
           </object>
         </child>
       </object>

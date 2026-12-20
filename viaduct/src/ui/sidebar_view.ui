@@ -54,6 +54,13 @@
         <attribute name="action">win.shortcuts</attribute>
       </item>
     </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">Quit</attribute>
+        <attribute name="action">win.quit</attribute>
+        <attribute name="accel">&lt;Primary&gt;q</attribute>
+      </item>
+    </section>
   </menu>
   <template class="ViaductSidebarView" parent="GtkWidget">
     <child>

@@ -978,7 +978,6 @@ impl ViaductWindow {
         let share_submenu = gio::Menu::new();
         share_submenu.append(Some("Copy URL with Title"), Some("win.copy-title-and-url"));
         share_submenu.append(Some("Email Link…"), Some("win.share-email"));
-        share_submenu.append(Some("Save to Pocket"), Some("win.share-pocket"));
         share_submenu.append(Some("Save to Instapaper"), Some("win.share-instapaper"));
         timeline_menu.append_submenu(Some("Send to"), &share_submenu);
 
@@ -1445,18 +1444,9 @@ impl ViaductWindow {
         }
     }
 
-    /// v2.6.25 — hand the article URL to Pocket's web "save" intent.
-    /// Pocket's `https://getpocket.com/edit?url=…` redirects to login
-    /// if needed; afterward the article ends up in their reading list.
-    pub(crate) fn act_share_pocket(&self) {
-        self.share_to(
-            "https://getpocket.com/edit?url=",
-            "This article has no URL to send to Pocket.",
-            "Couldn't open Pocket.",
-        );
-    }
-
-    /// v2.6.25 — same shape as Pocket but pointed at Instapaper.
+    /// v2.6.25 — hand the article URL to Instapaper's web "save" intent.
+    /// (A Pocket entry beside it was removed: Pocket shut down in July
+    /// 2025.)
     pub(crate) fn act_share_instapaper(&self) {
         self.share_to(
             "https://www.instapaper.com/edit?url=",
@@ -2132,6 +2122,22 @@ impl ViaductWindow {
         }
         sidebar.set_visible(show);
     }
+    /// Quit the app, even with "Keep running in background" on. Quit used
+    /// to live only in the tray menu, so without a tray host (stock GNOME)
+    /// a backgrounded viaduct could only be killed. Same path as the tray's
+    /// Quit: `Application::quit` skips the hide-on-close branch.
+    pub(crate) fn act_quit(&self) {
+        crate::tray::stop_service();
+        let imp = self.imp();
+        imp.sidebar_view.get().unparent_popovers();
+        if let Some(popover) = imp.timeline_popover.get() {
+            popover.unparent();
+        }
+        if let Some(app) = self.application() {
+            app.quit();
+        }
+    }
+
     pub(crate) fn act_shortcuts(&self) {
         let builder = gtk::Builder::from_string(include_str!("shortcuts.ui"));
         let Some(shortcuts_window) = builder.object::<gtk::ShortcutsWindow>("shortcuts_window")
