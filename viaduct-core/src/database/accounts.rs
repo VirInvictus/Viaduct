@@ -770,8 +770,13 @@ impl Account {
         let normalized = normalize_opml(parsed);
         self.update_opml(|opml| {
             let (merged, added) = merge_opml(opml, normalized);
+            // The gate keys on whether the merged tree differs, not on the
+            // new-feed count: a folder-only import (every url already
+            // subscribed) moves feeds into their imported folders and must
+            // save, or the import is parsed and then silently discarded.
+            let changed = merged != *opml;
             *opml = merged;
-            (!added.is_empty(), added)
+            (changed, added)
         })
         .await
     }

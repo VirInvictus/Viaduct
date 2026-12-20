@@ -111,6 +111,14 @@ const ARTICLE_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
 
 const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
 
+/// `db_info` flag: "1" arms the not-news rule for the decimal-ids
+/// migration backlog and the fresh account's first download — both
+/// re-draw the account's own history, so step 4's backfill counts drain
+/// instead of reaching the refresh tally. Cleared back to "0" once the
+/// missing-articles backlog demonstrably ends (the db-info surface has
+/// no delete). See `refresh_all_inner`.
+const INOREADER_BACKFILL_QUIET_KEY: &str = "inoreader-backfill-quiet-v1";
+
 /// `db_info` flag: the Miniflux account's full unread/starred status
 /// reconcile has completed at least once.
 const MINIFLUX_FULL_STATUS_RECONCILED_KEY: &str = "miniflux-full-status-reconciled";
@@ -427,20 +435,31 @@ impl InoreaderAccountDelegate {
         // once the subscription list is known. Only hashed rows in this
         // account's own feeds go, and starred ones stay, so articles a
         // local account keeps in the same database are left alone.
-        if account
+        let opml = account.load_opml().await?;
+        let feed_ids = crate::database::accounts::opml_feed_ids(&opml);
+        let fresh_account = feed_ids.is_empty();
+        let stamp_missing = account
             .db_info_get(INOREADER_DECIMAL_IDS_KEY)
             .await?
-            .is_none()
-        {
-            let feed_ids = crate::database::accounts::opml_feed_ids(&account.load_opml().await?);
-            if !feed_ids.is_empty() {
-                let removed = account.delete_non_decimal_articles(feed_ids).await?;
-                tracing::info!(
-                    removed,
-                    "inoreader: dropped articles stored under hashed ids"
-                );
-                account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
-            }
+            .is_none();
+        if stamp_missing && !fresh_account {
+            let removed = account.delete_non_decimal_articles(feed_ids).await?;
+            tracing::info!(
+                removed,
+                "inoreader: dropped articles stored under hashed ids"
+            );
+            account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
+        }
+        // Arm the not-news marker for the migration backlog and the
+        // fresh account's first download (the rule the empty-list
+        // first-download path in `refresh.rs` records). The backfill cap
+        // in step 4 spreads that history over many refresh cycles, so a
+        // one-cycle drain would silence only the first 250; the marker
+        // keeps every cycle of it quiet until step 4 disarms it.
+        if stamp_missing || fresh_account {
+            account
+                .db_info_set(INOREADER_BACKFILL_QUIET_KEY, "1")
+                .await?;
         }
 
         // 2. Send Article Status (Local -> Remote)
@@ -651,7 +670,25 @@ impl InoreaderAccountDelegate {
         }
 
         // 4. Refresh Missing Articles
-        let missing_ids = account.fetch_missing_article_ids().await?;
+        let mut missing_ids = account.fetch_missing_article_ids().await?;
+        // Per-cycle budget, the same shape as the Miniflux delegate's:
+        // the read-history step can queue months of ids on the migration
+        // cycle, and an uncapped loop turns that into thousands of
+        // `retrieve_entries` calls in one refresh (long cycle, quota
+        // burn, an extended pause-on-429 stretch). The missing set is
+        // recomputed every cycle, so truncating carries the remainder
+        // forward.
+        let backlog_ends_here = missing_ids.len() <= MISSING_ARTICLES_FETCH_LIMIT;
+        // While the not-news marker is armed, every backfill batch's
+        // counts drain immediately, so even an error later in the cycle
+        // can't leak them into the refresh toast. A set at or under the
+        // cap means this cycle fetched the backlog's remainder: disarm,
+        // and later arrivals are genuinely new again.
+        let backfill_is_quiet = account
+            .db_info_get(INOREADER_BACKFILL_QUIET_KEY)
+            .await?
+            .is_some_and(|v| v == "1");
+        missing_ids.truncate(MISSING_ARTICLES_FETCH_LIMIT);
         if !missing_ids.is_empty() {
             for chunk in missing_ids.chunks(100) {
                 let entries = self.caller.retrieve_entries(auth_token, chunk).await?;
@@ -711,8 +748,16 @@ impl InoreaderAccountDelegate {
                     // feeds. The reconcile has already written these
                     // items' statuses; the default only fills a gap.
                     account.upsert_synced_articles(articles, false).await?;
+                    if backfill_is_quiet {
+                        account.take_synced_new_counts();
+                    }
                 }
             }
+        }
+        if backfill_is_quiet && backlog_ends_here {
+            account
+                .db_info_set(INOREADER_BACKFILL_QUIET_KEY, "0")
+                .await?;
         }
 
         Ok(())

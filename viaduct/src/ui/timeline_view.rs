@@ -48,6 +48,14 @@ mod imp {
         pub selected_feed_id: RefCell<Option<String>>,
         /// Pending debounced FTS5 timeout, restarted on every keystroke.
         pub search_timeout: RefCell<Option<glib::SourceId>>,
+        /// Monotonically-increasing counter for the search-populate
+        /// pipeline (the `selection_fetch_generation` pattern from
+        /// window.rs). Every new search bumps it and captures the value;
+        /// when the async FTS query resolves, a mismatched counter means
+        /// a newer search or the empty-query restore superseded it, so
+        /// the stale results are dropped instead of overwriting fresher
+        /// timeline content.
+        pub search_generation: std::cell::Cell<u64>,
     }
 
     #[glib::object_subclass]
@@ -167,6 +175,20 @@ impl TimelineView {
             }
         });
 
+        // Closing the search invalidates in-flight results too: the text
+        // can be left intact, so no `search-changed` fires on the way
+        // out, and the resolving query would otherwise splice stale rows
+        // over whatever the timeline shows next.
+        let weak_for_mode = self.downgrade();
+        imp.search_bar
+            .connect_notify_local(Some("search-mode-enabled"), move |bar, _| {
+                if !bar.is_search_mode()
+                    && let Some(view) = weak_for_mode.upgrade()
+                {
+                    view.invalidate_pending_search();
+                }
+            });
+
         // Debounce keystrokes ~150ms before running FTS5 (NNW spec).
         // Without this every character hits SQLite — fine on small DBs,
         // painful at 50k.
@@ -193,7 +215,13 @@ impl TimelineView {
                 if query.trim().is_empty() {
                     // Clearing the search brings back the timeline of
                     // whatever the sidebar has selected, as NetNewsWire
-                    // does; with nothing selected it stays empty.
+                    // does; with nothing selected it stays empty. The
+                    // bump invalidates any in-flight search results so a
+                    // slow FTS query can't overwrite the restored
+                    // timeline when it resolves.
+                    let imp = view.imp();
+                    let g = imp.search_generation.get().wrapping_add(1);
+                    imp.search_generation.set(g);
                     view.clear();
                     if let Some(window) = view
                         .root()
@@ -209,6 +237,14 @@ impl TimelineView {
                 } else {
                     None
                 };
+                // Capture this search's generation; any newer search (or
+                // the empty-query restore) bumps the counter past it.
+                let generation = {
+                    let imp = view.imp();
+                    let g = imp.search_generation.get().wrapping_add(1);
+                    imp.search_generation.set(g);
+                    g
+                };
                 let account = account.clone();
                 let weak_for_result = view.downgrade();
                 glib::spawn_future_local(async move {
@@ -218,6 +254,17 @@ impl TimelineView {
                     {
                         Ok(results) => {
                             if let Some(view) = weak_for_result.upgrade() {
+                                // Cancel-stale guard: a newer search or the
+                                // restore already populated the view; these
+                                // results would overwrite fresher content.
+                                if view.imp().search_generation.get() != generation {
+                                    tracing::info!(
+                                        generation,
+                                        current = view.imp().search_generation.get(),
+                                        "search populate dropped — newer search or restore in flight"
+                                    );
+                                    return;
+                                }
                                 view.populate_with_snippets(results);
                                 view.refresh_statuses(account.clone());
                             }
@@ -231,6 +278,16 @@ impl TimelineView {
     }
 
     // -------------------- Public accessors --------------------
+
+    /// Invalidate any in-flight search results by bumping the search
+    /// generation. Called when the search closes and when the sidebar
+    /// selection changes, so a slow FTS query can't splice stale rows
+    /// over content that superseded it.
+    pub fn invalidate_pending_search(&self) {
+        let imp = self.imp();
+        let g = imp.search_generation.get().wrapping_add(1);
+        imp.search_generation.set(g);
+    }
 
     pub fn list_view(&self) -> gtk::ListView {
         self.imp().timeline_list_view.get()
