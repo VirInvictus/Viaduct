@@ -427,6 +427,7 @@ impl InoreaderAccountDelegate {
         // once the subscription list is known. Only hashed rows in this
         // account's own feeds go, and starred ones stay, so articles a
         // local account keeps in the same database are left alone.
+        let mut migration_ran = false;
         if account
             .db_info_get(INOREADER_DECIMAL_IDS_KEY)
             .await?
@@ -440,6 +441,7 @@ impl InoreaderAccountDelegate {
                     "inoreader: dropped articles stored under hashed ids"
                 );
                 account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
+                migration_ran = true;
             }
         }
 
@@ -713,6 +715,17 @@ impl InoreaderAccountDelegate {
                     account.upsert_synced_articles(articles, false).await?;
                 }
             }
+        }
+
+        // The migration cycle re-fetches everything it just deleted under
+        // the new decimal ids, so `upsert_synced_articles` counts months
+        // of history as new and the refresh toast and per-feed
+        // notifications fire for it. A migration re-download is not news
+        // (the same rule the empty-list first-download path in
+        // `refresh.rs` applies): drain the synced counts so the cycle's
+        // tally stays quiet.
+        if migration_ran {
+            account.take_synced_new_counts();
         }
 
         Ok(())
