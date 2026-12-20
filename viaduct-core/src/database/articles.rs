@@ -865,6 +865,13 @@ fn upsert_synced_articles(
 
 /// See `ArticlesDbOp::DeleteNonDecimalArticles`. Sync-service ids are
 /// signed decimal integers; the hashed ids are 32 hex digits.
+///
+/// The status sweep below is scoped to the ids the feed-scoped article
+/// sweep actually deleted (RETURNING), never a database-wide shape sweep:
+/// `statuses` carries no `feed_id`, and orphaned hashed rows from OTHER
+/// accounts must survive so a re-added old article keeps its read state
+/// (the `statuses`-outlive-articles invariant; startup's
+/// `DeleteOldStatuses` ages them out instead).
 fn delete_non_decimal_articles(conn: &mut Connection, feed_ids: &[String]) -> Result<usize> {
     if feed_ids.is_empty() {
         return Ok(0);
@@ -878,17 +885,27 @@ fn delete_non_decimal_articles(conn: &mut Connection, feed_ids: &[String]) -> Re
             "DELETE FROM articles
              WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
                AND feed_id IN ({placeholders})
-               AND article_id NOT IN (SELECT article_id FROM statuses WHERE starred = 1)"
+               AND article_id NOT IN (SELECT article_id FROM statuses WHERE starred = 1)
+             RETURNING article_id"
         );
-        removed += tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
+        let dropped: Vec<String> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get(0))?;
+            rows.collect::<std::result::Result<Vec<String>, _>>()?
+        };
+        removed += dropped.len();
+        if dropped.is_empty() {
+            continue;
+        }
+        for status_chunk in dropped.chunks(CHUNK) {
+            let placeholders = vec!["?"; status_chunk.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM statuses
+                 WHERE article_id IN ({placeholders}) AND starred = 0"
+            );
+            tx.execute(&sql, rusqlite::params_from_iter(status_chunk))?;
+        }
     }
-    tx.execute(
-        "DELETE FROM statuses
-         WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
-           AND starred = 0
-           AND article_id NOT IN (SELECT article_id FROM articles)",
-        [],
-    )?;
     tx.commit()?;
     Ok(removed)
 }
@@ -3506,6 +3523,42 @@ mod tests {
             .collect();
         assert_eq!(statuses, vec![starred]);
         assert_eq!(delete_non_decimal_articles(&mut conn, &[]).unwrap(), 0);
+    }
+
+    /// The id move may not sweep other accounts' preserved read state:
+    /// an orphaned hashed status row whose article already aged out and
+    /// whose feed is not the account's survives the sweep, so a
+    /// re-added old local article keeps its read state.
+    #[test]
+    fn delete_non_decimal_articles_spares_foreign_orphan_statuses() {
+        let mut conn = in_memory();
+        let orphan = article_id_for("https://local.example/feed", "aged-out");
+        let mut local = fts_article(&orphan, "aged out", "aged out");
+        local.feed_id = "https://local.example/feed".to_string();
+        batch_insert(&mut conn, vec![local]).unwrap();
+        conn.execute(
+            "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES (?1, 1, 0, 0)",
+            rusqlite::params![orphan],
+        )
+        .unwrap();
+        // Retention aged the article out; only the status row remains.
+        conn.execute(
+            "DELETE FROM articles WHERE article_id = ?1",
+            rusqlite::params![orphan],
+        )
+        .unwrap();
+        assert_eq!(
+            delete_non_decimal_articles(&mut conn, &["feed".to_string()]).unwrap(),
+            0
+        );
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM statuses WHERE article_id = ?1 AND read = 1",
+                rusqlite::params![orphan],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
     }
 
     /// A custom Smart Feed's badge counts its unread matches.
