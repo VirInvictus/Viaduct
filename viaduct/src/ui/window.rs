@@ -666,6 +666,10 @@ impl ViaductWindow {
                 let imp = window.imp();
                 let g = imp.selection_fetch_generation.get().wrapping_add(1);
                 imp.selection_fetch_generation.set(g);
+                // A just-clicked feed's populate outranks any in-flight
+                // search: drop those results so they can't splice back
+                // over the clicked feed's timeline.
+                imp.timeline_view.get().invalidate_pending_search();
                 // A Next-Unread selection hands its pending auto-jump to
                 // this fetch (`Some(0)` is the unattached marker the
                 // advance left); any other click while a jump is already

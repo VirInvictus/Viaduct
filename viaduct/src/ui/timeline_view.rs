@@ -175,6 +175,20 @@ impl TimelineView {
             }
         });
 
+        // Closing the search invalidates in-flight results too: the text
+        // can be left intact, so no `search-changed` fires on the way
+        // out, and the resolving query would otherwise splice stale rows
+        // over whatever the timeline shows next.
+        let weak_for_mode = self.downgrade();
+        imp.search_bar
+            .connect_notify_local(Some("search-mode-enabled"), move |bar, _| {
+                if !bar.is_search_mode()
+                    && let Some(view) = weak_for_mode.upgrade()
+                {
+                    view.invalidate_pending_search();
+                }
+            });
+
         // Debounce keystrokes ~150ms before running FTS5 (NNW spec).
         // Without this every character hits SQLite — fine on small DBs,
         // painful at 50k.
@@ -264,6 +278,16 @@ impl TimelineView {
     }
 
     // -------------------- Public accessors --------------------
+
+    /// Invalidate any in-flight search results by bumping the search
+    /// generation. Called when the search closes and when the sidebar
+    /// selection changes, so a slow FTS query can't splice stale rows
+    /// over content that superseded it.
+    pub fn invalidate_pending_search(&self) {
+        let imp = self.imp();
+        let g = imp.search_generation.get().wrapping_add(1);
+        imp.search_generation.set(g);
+    }
 
     pub fn list_view(&self) -> gtk::ListView {
         self.imp().timeline_list_view.get()
