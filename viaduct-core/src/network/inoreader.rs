@@ -443,11 +443,19 @@ pub struct ReaderAPICaller {
 }
 
 /// The `Authorization` value for a ClientLogin token, marked sensitive
-/// so HTTP debug output doesn't print it.
-fn google_login(auth_token: &str) -> reqwest::header::HeaderValue {
+/// so HTTP debug output doesn't print it. A token that can't ride a
+/// header value (non-ASCII or control characters: a corrupt keyring
+/// entry) is an error, not an empty `auth=` the server would greet
+/// with a confusing 401.
+fn google_login(auth_token: &str) -> Result<reqwest::header::HeaderValue> {
     let text = format!("GoogleLogin auth={auth_token}");
-    crate::network::http::sensitive_header(&text)
-        .unwrap_or_else(|| reqwest::header::HeaderValue::from_static("GoogleLogin auth="))
+    crate::network::http::sensitive_header(&text).ok_or_else(|| {
+        ViaductError::Network(NetworkError::Auth(
+            "stored Inoreader token cannot be sent as a header value; \
+             re-add the account to refresh it"
+                .to_string(),
+        ))
+    })
 }
 
 impl ReaderAPICaller {
@@ -547,10 +555,8 @@ impl ReaderAPICaller {
             .api_base_url()
             .join(ReaderAPIEndpoints::Token.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
-        let mut request = self
-            .client
-            .get(url)
-            .header("Authorization", google_login(auth_token));
+        let auth = google_login(auth_token)?;
+        let mut request = self.client.get(url).header("Authorization", auth);
 
         request = self.add_variant_headers(request);
 
@@ -629,11 +635,12 @@ impl ReaderAPICaller {
             .api_base_url()
             .join(ReaderAPIEndpoints::SubscriptionList.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
+        let auth = google_login(auth_token)?;
         let request = self
             .client
             .get(url)
             .query(&[("output", "json")])
-            .header("Authorization", google_login(auth_token));
+            .header("Authorization", auth);
 
         let request = apply_conditional_get(request, conditional_get);
         let request = self.add_variant_headers(request);
@@ -676,11 +683,12 @@ impl ReaderAPICaller {
             .api_base_url()
             .join(ReaderAPIEndpoints::TagList.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
+        let auth = google_login(auth_token)?;
         let request = self
             .client
             .get(url)
             .query(&[("output", "json")])
-            .header("Authorization", google_login(auth_token));
+            .header("Authorization", auth);
 
         let request = if self.variant == ReaderAPIVariant::Inoreader {
             request.query(&[("types", "1")])
@@ -728,12 +736,16 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::SubscriptionAdd.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&[("T", token), ("quickadd", url.to_string())]);
                 self.add_variant_headers(request)
             })
@@ -765,12 +777,16 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::SubscriptionEdit.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&[
                         ("T", token),
                         ("s", subscription_id.to_string()),
@@ -799,6 +815,10 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::SubscriptionEdit.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let mut params = vec![
@@ -820,7 +840,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -885,12 +905,16 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::RenameTag.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&[
                         ("T", token),
                         ("s", format!("user/-/label/{}", old_name)),
@@ -912,12 +936,16 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::DisableTag.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&[("T", token), ("s", folder_external_id.to_string())]);
                 self.add_variant_headers(request)
             })
@@ -943,6 +971,10 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::Contents.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let mut params = vec![
@@ -961,7 +993,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -1043,11 +1075,12 @@ impl ReaderAPICaller {
                 .api_base_url()
                 .join(ReaderAPIEndpoints::ItemIds.path())
                 .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
+            let auth = google_login(auth_token)?;
             let mut request = self
                 .client
                 .get(url)
                 .query(&query)
-                .header("Authorization", google_login(auth_token));
+                .header("Authorization", auth);
 
             request = self.add_variant_headers(request);
 
@@ -1097,6 +1130,10 @@ impl ReaderAPICaller {
 
         let action = if add { "a" } else { "r" };
 
+        // The ClientLogin header is invariant across the write-token
+        // retry (the retry refreshes the `T` token, not this one), so
+        // it's built once here where a corrupt token can fail the call.
+        let auth = google_login(auth_token)?;
         let resp = self
             .with_write_token(auth_token, |token| {
                 let mut params = vec![
@@ -1113,7 +1150,7 @@ impl ReaderAPICaller {
                 let request = self
                     .client
                     .post(endpoint.clone())
-                    .header("Authorization", google_login(auth_token))
+                    .header("Authorization", auth.clone())
                     .form(&params);
                 self.add_variant_headers(request)
             })
@@ -1132,10 +1169,11 @@ impl ReaderAPICaller {
             .join(ReaderAPIEndpoints::SubscriptionImport.path())
             .map_err(|e| ViaductError::Network(NetworkError::InvalidUrl(e)))?;
 
+        let auth = google_login(auth_token)?;
         let mut request = self
             .client
             .post(endpoint)
-            .header("Authorization", google_login(auth_token))
+            .header("Authorization", auth)
             .header("Content-Type", "text/xml")
             .body(opml_data.to_vec());
 

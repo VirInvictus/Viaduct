@@ -2631,11 +2631,11 @@ impl ViaductWindow {
     }
 
     /// Capture-phase shortcut controller scoped to the timeline `ListView`.
-    /// `gtk::Application::set_accels_for_action` installs window-bubble
-    /// accelerators which fire AFTER the focused widget — and `GtkListView`
-    /// consumes Up/Down/Home/End/Return/space in the target phase. Without
-    /// this we'd lose `j`/`k`/`Down`/`Up`/`space`/`Return` and friends as
-    /// soon as the user clicked a row. By attaching a Capture-phase
+    /// GTK runs application accelerators before the focused widget sees
+    /// the key (the `BARE_KEY_ACCELS` note in actions.rs), but
+    /// `GtkListView`'s own key handling still wins for
+    /// Up/Down/Home/End/Return/space, so those actions died the moment
+    /// the user clicked a row. By attaching a Capture-phase
     /// controller directly to the list view, the action fires before the
     /// list view's built-in handlers.
     /// Install the capture-phase navigation shortcuts on every widget that
@@ -2645,8 +2645,8 @@ impl ViaductWindow {
     /// handling. The article `WebKitWebView` needs them for the opposite
     /// reason (Phase 19): once focus moves into the body so Space can reach
     /// WebKit's native paging, WebKit would otherwise swallow `Down`/`Up`
-    /// as scrolling and strand `j`/`k`/`n` behind the focused widget, since
-    /// app accelerators run at bubble phase. Capturing here keeps spec.md
+    /// as scrolling and strand `j`/`k`/`n` behind the focused widget.
+    /// Capturing here keeps spec.md
     /// §5's two halves ("Space pages the article" and "Down moves the
     /// list") true at the same time. Space is deliberately absent from
     /// `NAV_BINDINGS`, so it alone falls through to WebKit.
