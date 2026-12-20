@@ -1,3 +1,5 @@
+# viaduct: Patch Notes
+
 ## v4.6.0: Review sweep from a new contributor (2026-12-20)
 
 Forty-six commits across PRs #19, #20, and #21 by first-time contributor @user236404: a one-commit-per-fix pass over v4.5.0 that repaired 32 bugs (each reproduced first, or found by reading), added the missing Quit path, dropped two dead dependency chains, indexed the articles table by feed, and fixed three interactions in the keyboard layer. Verified before merge with three independent code reviews, per-branch and combined local batteries (fmt, clippy `-D warnings`, `cargo test --workspace`), and a GUI smoke pass; 362 tests, up from 328. One main-thread hardening ride-along closes the only review finding that touched data.
@@ -20,8 +22,6 @@ Forty-six commits across PRs #19, #20, and #21 by first-time contributor @user23
 - **Fixed: ending a search brings back the timeline.** Clearing the search box emptied the view; it now returns to the selected feed, folder, or smart feed. (#21)
 - **Fixed: "Show read articles" actually toggles.** The action's state was a maybe-boolean GVariant that every change failed to type-check; it is a plain boolean now. (#21)
 - **Hardened: the one-time Inoreader id cleanup no longer sweeps other accounts' preserved read state.** The cleanup's status sweep ran database-wide (statuses carry no feed id), so a local account's aged-out read-state rows could be wiped once at migration, returning re-added old articles unread. It is now scoped to the ids the feed-scoped article sweep actually deletes, and a test pins that a foreign orphan status row survives. (Review follow-up to #19)
-# viaduct: Patch Notes
-
 ## v4.5.0: Miniflux accounts (2026-12-17)
 
 The third account type: a full port of NetNewsWire's Miniflux support (PR #5405), built in-house from the recorded roadmap candidate, riding the same release as four ports from the December sync window. 328 tests; clippy `-D warnings` clean.
