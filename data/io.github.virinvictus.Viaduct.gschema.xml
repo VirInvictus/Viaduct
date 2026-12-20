@@ -52,8 +52,9 @@
       <default>false</default>
       <summary>Show notification when new articles arrive</summary>
       <description>
-        When enabled, viaduct emits a desktop notification summarizing the
-        number of new articles received during each refresh cycle.
+        When enabled, viaduct emits a desktop notification after a refresh
+        cycle for each feed that received new unread articles and has new
+        article notifications turned on in its Feed Settings.
       </description>
     </key>
 

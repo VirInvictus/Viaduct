@@ -71,6 +71,7 @@ pub struct Outline {
     pub outlines: Vec<Outline>,
 }
 
+#[derive(Clone)]
 pub struct OpmlFile {
     pub folders: Vec<Folder>,
     pub standalone_feeds: Vec<Feed>,
@@ -928,26 +929,55 @@ impl OpmlWriter {
     }
 
     pub async fn save(&self, file: OpmlFile) -> Result<()> {
+        let pending = self.queue(file).await?;
+        Self::wait(pending).await
+    }
+
+    /// Hand `file` to the writer and return the receiver for its flush
+    /// result. Saves are written in the order they were queued, so a caller
+    /// that queues while holding its own edit lock gets ordered writes
+    /// without holding the lock through the debounce.
+    pub async fn queue(&self, file: OpmlFile) -> Result<oneshot::Receiver<Result<()>>> {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(OpmlWriterMsg::Save(file, tx))
             .await
             .map_err(|_| ViaductError::Database(crate::error::DatabaseError::WriterGone))?;
-        rx.await.unwrap_or_else(|_| {
+        Ok(rx)
+    }
+
+    /// Await the flush result of a [`OpmlWriter::queue`]d save.
+    pub async fn wait(pending: oneshot::Receiver<Result<()>>) -> Result<()> {
+        pending.await.unwrap_or_else(|_| {
             Err(ViaductError::Database(
                 crate::error::DatabaseError::WriterGone,
             ))
         })
     }
 
+    /// Write to a temp file, fsync it, then rename over the real file, so a
+    /// crash or power cut leaves either the old list or the new one, never
+    /// an empty or truncated file (the rename alone isn't durable).
     async fn write_to_disk(path: &Path, file: &OpmlFile) -> std::io::Result<()> {
         let xml = serialize_opml(file).map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        let temp_path = path.with_extension("opml.tmp");
-        tokio::fs::write(&temp_path, xml).await?;
-        tokio::fs::rename(temp_path, path).await?;
-
-        Ok(())
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let temp_path = path.with_extension("opml.tmp");
+            let mut temp = std::fs::File::create(&temp_path)?;
+            temp.write_all(xml.as_bytes())?;
+            temp.sync_all()?;
+            drop(temp);
+            std::fs::rename(&temp_path, &path)?;
+            if let Some(dir) = path.parent()
+                && let Ok(dir) = std::fs::File::open(dir)
+            {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 

@@ -226,7 +226,7 @@ impl ImageCache {
         {
             warn!(?e, "failed to create cache dir");
         }
-        if let Err(e) = tokio::fs::write(&disk_path, &bytes).await {
+        if let Err(e) = write_atomically(&disk_path, &bytes).await {
             warn!(?e, "failed to persist cache file");
         } else {
             debug!(%url, kind = ?kind, bytes = bytes.len(), path = ?disk_path, "image cache: disk write");
@@ -236,6 +236,29 @@ impl ImageCache {
         inner.lru_mut(kind).put(url.to_string(), bytes.clone());
         Some(bytes)
     }
+}
+
+/// Write `bytes` to a temp file beside `path`, then rename it into place,
+/// so a crash mid-write can't leave a truncated image that the disk tier
+/// would serve until it aged out. The temp name is unique per write, so two
+/// fetches of the same image can't interleave in one file.
+async fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    if let Err(e) = tokio::fs::write(&temp, bytes).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&temp, path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -329,6 +352,23 @@ pub fn color_for(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn atomic_cache_write_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("viaduct-cache-w-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("abc");
+        write_atomically(&path, b"one").await.unwrap();
+        write_atomically(&path, b"two").await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"two");
+        let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(e) = entries.next_entry().await.unwrap() {
+            names.push(e.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["abc".to_string()]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 
     #[test]
     fn cache_filename_is_md5_hex() {

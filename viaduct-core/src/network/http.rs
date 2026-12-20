@@ -123,6 +123,41 @@ pub fn build_default_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+/// Client for a sync service's API (Miniflux, Inoreader). Same baseline
+/// as [`build_default_client`], but it follows a redirect only within the
+/// same host and port and never from HTTPS to HTTP: these requests carry
+/// API keys in custom headers (`X-Auth-Token`, `AppKey`) that reqwest's
+/// cross-host header stripping doesn't know about, so a redirect to
+/// another host would have handed it the key.
+pub fn build_api_client() -> Result<Client, reqwest::Error> {
+    client_builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let Some(first) = attempt.previous().first() else {
+                return attempt.follow();
+            };
+            let next = attempt.url();
+            let same_origin = next.host_str() == first.host_str()
+                && next.port_or_known_default() == first.port_or_known_default();
+            let downgrade = first.scheme() == "https" && next.scheme() != "https";
+            if same_origin && !downgrade {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+}
+
+/// A header value that HTTP debug output and logs won't print.
+pub fn sensitive_header(value: &str) -> Option<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(value).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
 /// Builder variant that lets the caller layer on a timeout or other
 /// per-subsystem tweaks before `.build()`. Returns the same baseline
 /// (UA + rustls + gzip + brotli).
@@ -149,15 +184,23 @@ pub async fn read_body_capped(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, bool), reqwest::Error> {
-    let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(256 * 1024));
+    // Size the buffer from the announced length when there is one, so a
+    // small response doesn't reserve 256 KiB; the cap still bounds it.
+    let initial = response
+        .content_length()
+        .map_or(16 * 1024, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        .min(max_bytes)
+        .min(256 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(initial);
     loop {
         match response.chunk().await? {
             Some(chunk) => {
                 let remaining = max_bytes.saturating_sub(buf.len());
-                if chunk.len() >= remaining {
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..remaining]);
-                    }
+                // Only bytes past the cap mean truncation: a body exactly
+                // as long as the cap is complete, and used to be reported
+                // as cut off (so consumers threw it away).
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
                     return Ok((buf, true));
                 }
                 buf.extend_from_slice(&chunk);

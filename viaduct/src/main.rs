@@ -157,6 +157,12 @@ fn main() -> glib::ExitCode {
                 info!(%url, "open: not a feed:/feeds: subscription link; ignored");
                 return;
             };
+            // GApplication delivers a launch-time URI through `open` and
+            // never emits `activate`, so a link opened while viaduct wasn't
+            // running found no window to show. Build it the usual way.
+            if app.windows().is_empty() {
+                app.activate();
+            }
             let app = app.clone();
             glib::spawn_future_local(async move {
                 // A fresh launch may still be inside connect_activate's

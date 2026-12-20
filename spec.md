@@ -193,7 +193,7 @@ All state lives under `$XDG_DATA_HOME/viaduct/`:
 
 * `smart-feeds.json`: user-defined custom smart feeds (atomic temp-file + rename writes).
 
-* `local.opml`: feed + folder hierarchy (coalesced save, ~500 ms debounce, atomic temp-file + rename).
+* `local.opml` (local account), `inoreader.opml` or `miniflux.opml` (sync accounts): feed + folder hierarchy, one file per account kind (coalesced save, ~500 ms debounce, edits serialized through an in-memory copy, fsynced temp-file + rename).
 * `articles.sqlite`: `articles`, `statuses`, `authors`, `authorsLookup`, FTS5 `search`.
 * `feed-settings.sqlite`: the per-feed cache (ETag, Last-Modified, Cache-Control, favicon URLs, edited names, authors JSON, folder-relationship JSON, last-check date, per-feed Reader View preference, the Inoreader list conditional-GET markers).
 * `sync.sqlite`: the `syncStatus` queue (remote accounts only; local accounts wipe it at startup).

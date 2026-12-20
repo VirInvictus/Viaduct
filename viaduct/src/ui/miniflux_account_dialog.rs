@@ -250,8 +250,24 @@ pub fn present(parent: &ViaductWindow) {
                             },
                         ),
                     };
+                    // The delegate prefers a stored token over a Basic
+                    // login, so a password login saved after a token kept
+                    // using the old token. The other kind's secret is
+                    // removed once the new one is stored.
+                    let other = if id == "miniflux" {
+                        "miniflux-basic"
+                    } else {
+                        "miniflux"
+                    };
                     match crate::network::credentials::store_credentials(id, &creds).await {
-                        Ok(()) => SaveOutcome::Stored,
+                        Ok(()) => match crate::network::credentials::delete_credentials(other)
+                            .await
+                        {
+                            Ok(()) => SaveOutcome::Stored,
+                            Err(e) => SaveOutcome::StoreFailed(format!(
+                                "the previous login could not be removed: {e}"
+                            )),
+                        },
                         Err(e) => SaveOutcome::StoreFailed(format!("{e}")),
                     }
                 }
@@ -270,10 +286,22 @@ pub fn present(parent: &ViaductWindow) {
                     // is recoverable by re-running Save (the credentials
                     // are already in the keyring).
                     let endpoint_string = endpoint.as_str().trim_end_matches('/').to_string();
-                    let store_result =
-                        account
+                    // A different server: its entry ids and fetch history
+                    // aren't the old server's, so start over with it.
+                    let previous = account.db_info_get("miniflux-endpoint").await.ok().flatten();
+                    let moved = previous
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty() && p != endpoint_string);
+                    let mut store_result = Ok(());
+                    if moved {
+                        store_result =
+                            crate::database::delegate::forget_miniflux_server_state(&account).await;
+                    }
+                    if store_result.is_ok() {
+                        store_result = account
                             .db_info_set("miniflux-endpoint", &endpoint_string)
                             .await;
+                    }
                     let _ = case;
                     window.close();
                     if let Some(parent) = window

@@ -3,6 +3,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for details.
 
 pub mod date;
+pub mod encoding;
 pub mod html;
 pub mod html_url_resolver;
 pub mod json;

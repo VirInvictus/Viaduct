@@ -198,7 +198,7 @@ impl TimelineView {
                     view.clear();
                     return;
                 }
-                let fts_query = format!("{}*", escape_fts5(&query));
+                let fts_query = fts5_prefix_query(&query);
                 let feed_filter = if view.imp().scope_toggle.is_active() {
                     view.imp().selected_feed_id.borrow().clone()
                 } else {
@@ -332,6 +332,12 @@ impl TimelineView {
     /// Bulk-fetch read/starred status for every node currently in the
     /// store and copy it onto the nodes. Called after every repopulate.
     pub fn refresh_statuses(&self, account: Arc<Account>) {
+        self.refresh_statuses_then(account, || {});
+    }
+
+    /// `refresh_statuses`, then `done` once the statuses are on the rows
+    /// (also when there was nothing to fetch or the fetch failed).
+    pub fn refresh_statuses_then(&self, account: Arc<Account>, done: impl FnOnce() + 'static) {
         let store = self.store();
         let mut ids: Vec<String> = Vec::with_capacity(store.n_items() as usize);
         let mut nodes: Vec<ArticleNode> = Vec::with_capacity(ids.capacity());
@@ -347,6 +353,7 @@ impl TimelineView {
             nodes.push(node.clone());
         }
         if ids.is_empty() {
+            done();
             return;
         }
         glib::spawn_future_local(async move {
@@ -364,6 +371,7 @@ impl TimelineView {
                 }
                 Err(e) => tracing::debug!(?e, "bulk status fetch failed"),
             }
+            done();
         });
     }
 
@@ -373,11 +381,32 @@ impl TimelineView {
         self.imp().search_bar.is_search_mode()
     }
 
+    /// Whether the timeline is in search mode with a query typed, even
+    /// one that matched nothing. Mark All as Read and the post-refresh
+    /// reload go by this, not by whether the rows carry snippets: an empty
+    /// result has no rows to tell from, so a search that matched nothing
+    /// was taken for the feed's own list.
+    pub fn is_searching(&self) -> bool {
+        self.search_active() && !self.imp().search_entry.text().trim().is_empty()
+    }
+
     /// Pull keyboard focus into the search entry. Called by the window's
     /// `act_focus_search` (Ctrl+F) after activating the search button.
     pub fn focus_search_entry(&self) {
         self.imp().search_entry.get().grab_focus();
     }
+}
+
+/// The FTS5 query for what the user typed: every word must match, each as
+/// a prefix (`rust gtk` finds articles containing both, in any order). The
+/// whole input used to become one quoted phrase, so several words only
+/// matched when they appeared side by side.
+fn fts5_prefix_query(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|word| format!("{}*", escape_fts5(word)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Escape FTS5 special characters so user input is treated as a literal
@@ -392,6 +421,13 @@ fn escape_fts5(term: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts5_prefix_query_matches_every_word() {
+        assert_eq!(fts5_prefix_query("rust"), "\"rust\"*");
+        assert_eq!(fts5_prefix_query("  rust   gtk "), "\"rust\"* \"gtk\"*");
+        assert_eq!(fts5_prefix_query("a\"b c"), "\"a\"\"b\"* \"c\"*");
+    }
 
     #[test]
     fn escape_fts5_wraps_and_doubles_quotes() {

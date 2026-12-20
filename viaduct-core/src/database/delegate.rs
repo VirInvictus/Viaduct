@@ -92,6 +92,29 @@ impl SyncRateLimiter {
 const SYNC_CGET_SUBSCRIPTIONS: &str = "sync-cget-subscriptions";
 const SYNC_CGET_TAGS: &str = "sync-cget-tags";
 
+/// `db_info` flag: Inoreader articles are stored under the server's
+/// canonical decimal item id (NNW's `syncServiceID` contract, the shape
+/// the Miniflux delegate already uses). They used to be stored under
+/// `article_id_for(stream, id)` hashes while the server's unread/starred
+/// lists and the status-send path speak decimal ids, so nothing ever
+/// matched: every local read or star change was dropped instead of sent,
+/// and each reconcile marked every local unread article read, removed
+/// every local star and downloaded the server's unread and starred items
+/// again. The first sync that knows its subscription list drops the
+/// unstarred hashed rows in those feeds (the reconcile and backfill bring
+/// the server's articles back under their real ids) and sets this flag.
+/// `db_info` key: start of the last Inoreader all-items fetch (Unix
+/// seconds), the next one's `ot` (NNW `lastArticleFetchStartTime`).
+const INOREADER_LAST_ARTICLE_FETCH_KEY: &str = "inoreader-last-article-fetch";
+/// How far back the first all-items fetch reaches (NNW: three months).
+const ARTICLE_HISTORY_SECS: i64 = 90 * 24 * 60 * 60;
+
+const INOREADER_DECIMAL_IDS_KEY: &str = "inoreader-decimal-ids-v1";
+
+/// `db_info` flag: the Miniflux account's full unread/starred status
+/// reconcile has completed at least once.
+const MINIFLUX_FULL_STATUS_RECONCILED_KEY: &str = "miniflux-full-status-reconciled";
+
 async fn load_conditional_get(account: &Account, key: &str) -> Result<ConditionalGetHeaders> {
     let etag = account
         .db_info_get(&format!("{key}-etag"))
@@ -337,11 +360,30 @@ impl InoreaderAccountDelegate {
         // rather than reconciling against a half-present server picture.
         let sub_cget = load_conditional_get(account, SYNC_CGET_SUBSCRIPTIONS).await?;
         let tags_cget = load_conditional_get(account, SYNC_CGET_TAGS).await?;
-        let subscriptions = self
+        let mut subscriptions = self
             .caller
             .retrieve_subscriptions(auth_token, &sub_cget)
             .await?;
-        let tags = self.caller.retrieve_tags(auth_token, &tags_cget).await?;
+        let mut tags = self.caller.retrieve_tags(auth_token, &tags_cget).await?;
+        // The reconcile needs both lists. When only one comes back 304,
+        // fetch that one again without validators: skipping the reconcile
+        // instead meant an unchanged tag list kept a new subscription from
+        // ever appearing (and the other way round).
+        match (subscriptions.items.is_some(), tags.items.is_some()) {
+            (true, false) => {
+                tags = self
+                    .caller
+                    .retrieve_tags(auth_token, &ConditionalGetHeaders::default())
+                    .await?;
+            }
+            (false, true) => {
+                subscriptions = self
+                    .caller
+                    .retrieve_subscriptions(auth_token, &ConditionalGetHeaders::default())
+                    .await?;
+            }
+            _ => {}
+        }
 
         let ReaderAPIListResult {
             items: subscription_items,
@@ -354,13 +396,16 @@ impl InoreaderAccountDelegate {
 
         match (subscription_items, tag_items) {
             (Some(subscriptions), Some(tags)) => {
-                let existing_opml = account.load_opml().await?;
-                let synced_opml = crate::database::opml::sync_inoreader_account(
-                    &existing_opml,
-                    subscriptions,
-                    tags,
-                );
-                account.save_opml(synced_opml).await?;
+                account
+                    .update_opml(|opml| {
+                        *opml = crate::database::opml::sync_inoreader_account(
+                            opml,
+                            subscriptions,
+                            tags,
+                        );
+                        (true, ())
+                    })
+                    .await?;
 
                 // Markers commit only after the reconcile is applied, so an
                 // interrupted cycle can't 304 away its own retry (the
@@ -368,12 +413,33 @@ impl InoreaderAccountDelegate {
                 store_conditional_get(account, SYNC_CGET_SUBSCRIPTIONS, &subscription_cget).await?;
                 store_conditional_get(account, SYNC_CGET_TAGS, &tag_cget).await?;
             }
-            // A 304 proves the list is unchanged server-side, so skipping
-            // loses nothing; the next cycle reconciles when a list changes.
+            // Both lists 304 (or a refetch above still came back without
+            // a list): nothing changed server-side, so skipping loses
+            // nothing.
             _ => {
                 tracing::debug!(
                     "inoreader: subscription/tag lists unmodified (304); reconcile skipped"
                 );
+            }
+        }
+
+        // One-time move to canonical ids (see `INOREADER_DECIMAL_IDS_KEY`),
+        // once the subscription list is known. Only hashed rows in this
+        // account's own feeds go, and starred ones stay, so articles a
+        // local account keeps in the same database are left alone.
+        if account
+            .db_info_get(INOREADER_DECIMAL_IDS_KEY)
+            .await?
+            .is_none()
+        {
+            let feed_ids = crate::database::accounts::opml_feed_ids(&account.load_opml().await?);
+            if !feed_ids.is_empty() {
+                let removed = account.delete_non_decimal_articles(feed_ids).await?;
+                tracing::info!(
+                    removed,
+                    "inoreader: dropped articles stored under hashed ids"
+                );
+                account.db_info_set(INOREADER_DECIMAL_IDS_KEY, "1").await?;
             }
         }
 
@@ -473,6 +539,26 @@ impl InoreaderAccountDelegate {
         if self.should_skip_status_downloads_to_conserve_quota().await {
             tracing::debug!("inoreader: status reconcile skipped for quota");
         } else {
+            // NNW's `allForAccount` step: every item in the reading list
+            // since the last article fetch (three months back on the
+            // first sync) is marked read, the unread download below puts
+            // back the ones still unread, and step 4 fetches the bodies.
+            // Without it only unread and starred items ever arrived, so a
+            // new profile had none of the account's read history.
+            let fetch_start = chrono::Utc::now().timestamp();
+            let since = account
+                .db_info_get(INOREADER_LAST_ARTICLE_FETCH_KEY)
+                .await?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(fetch_start - ARTICLE_HISTORY_SECS);
+            let all_ids = self
+                .caller
+                .retrieve_item_ids_since(auth_token, ItemIDType::AllForAccount, None, Some(since))
+                .await?;
+            if !all_ids.is_empty() {
+                account.update_statuses_read(all_ids, true).await?;
+            }
+
             let remote_unread_ids: std::collections::HashSet<String> = self
                 .caller
                 .retrieve_item_ids(auth_token, ItemIDType::Unread, None)
@@ -559,6 +645,9 @@ impl InoreaderAccountDelegate {
                     .update_statuses_starred(delta_unstarred, false)
                     .await?;
             }
+            account
+                .db_info_set(INOREADER_LAST_ARTICLE_FETCH_KEY, &fetch_start.to_string())
+                .await?;
         }
 
         // 4. Refresh Missing Articles
@@ -570,9 +659,9 @@ impl InoreaderAccountDelegate {
                 for entry in entries {
                     if let Some(ref stream_id) = entry.origin.stream_id {
                         let stream_id = stream_id.clone();
-                        let unique_id = entry.unique_id();
-                        let article_id =
-                            crate::database::articles::article_id_for(&stream_id, &unique_id);
+                        // The server's decimal item id, the same id its
+                        // unread/starred lists and the status sends use.
+                        let article_id = entry.unique_id();
 
                         let date_published = entry
                             .published_timestamp
@@ -616,7 +705,12 @@ impl InoreaderAccountDelegate {
                     }
                 }
                 if !articles.is_empty() {
-                    account.batch_insert_articles(articles).await?;
+                    // Through the counting upsert, so the refresh cycle
+                    // hears about the new articles (notifications, toast):
+                    // the per-feed refresher no longer fetches Inoreader
+                    // feeds. The reconcile has already written these
+                    // items' statuses; the default only fills a gap.
+                    account.upsert_synced_articles(articles, false).await?;
                 }
             }
         }
@@ -821,6 +915,24 @@ const MISSING_ARTICLES_FETCH_LIMIT: usize = 250;
 /// Fetched entries are saved, and deleted statuses removed, after each
 /// chunk of this many (upstream `missingArticlesChunkSize`).
 const MISSING_ARTICLES_CHUNK_SIZE: usize = 50;
+
+/// Forget what the account learned from its previous Miniflux server,
+/// for when the server address changes: the last-fetch stamp, the
+/// completed-reconcile flag and the detected version, so the next sync
+/// starts as a first sync against the new server, and the queued status
+/// changes, whose entry ids belong to the old server and would toggle
+/// unrelated entries on the new one. Called from the account dialog.
+pub async fn forget_miniflux_server_state(account: &Account) -> Result<()> {
+    for key in [
+        "miniflux-last-article-fetch",
+        MINIFLUX_FULL_STATUS_RECONCILED_KEY,
+        MINIFLUX_DETECTED_VERSION_KEY,
+    ] {
+        account.db_info_set(key, "").await?;
+    }
+    account.wipe_sync_statuses().await?;
+    Ok(())
+}
 
 pub struct MinifluxAccountDelegate {
     caller: crate::network::miniflux::MinifluxAPICaller,
@@ -1084,6 +1196,7 @@ impl MinifluxAccountDelegate {
                     self.caller
                         .update_entries_read(&endpoint, &credentials, chunk, flag)
                         .await
+                        .map(|()| Vec::new())
                 } else {
                     self.caller
                         .update_entries_starred(
@@ -1096,9 +1209,28 @@ impl MinifluxAccountDelegate {
                         .await
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(unconfirmed) => {
+                        // Entries whose state the server didn't report stay
+                        // queued for the next sync.
+                        if !unconfirmed.is_empty() {
+                            let retry: Vec<(String, String)> = unconfirmed
+                                .iter()
+                                .map(|id| (id.to_string(), key.to_string()))
+                                .collect();
+                            if let Err(e) = account
+                                .reset_sync_statuses_selected_for_processing(retry)
+                                .await
+                            {
+                                tracing::warn!(
+                                    ?e,
+                                    key,
+                                    "unconfirmed status rows could not be un-selected; reset-all at cycle end re-arms them"
+                                );
+                            }
+                        }
                         let pairs: Vec<(String, String)> = chunk
                             .iter()
+                            .filter(|id| !unconfirmed.contains(id))
                             .map(|id| (id.to_string(), key.to_string()))
                             .collect();
                         if let Err(e) = account
@@ -1111,7 +1243,7 @@ impl MinifluxAccountDelegate {
                                 "landed status rows could not be cleared; a later cycle re-arms them"
                             );
                         }
-                        sent_count += chunk.len();
+                        sent_count += chunk.len() - unconfirmed.len();
                     }
                     Err(e) => {
                         saved_error = Some(e);
@@ -1346,15 +1478,25 @@ impl MinifluxAccountDelegate {
             .retrieve_categories(&endpoint, &credentials)
             .await?;
         let feeds = self.caller.retrieve_feeds(&endpoint, &credentials).await?;
-        let existing_opml = account.load_opml().await?;
-        let synced =
-            crate::database::opml::sync_miniflux_account(&existing_opml, &categories, &feeds);
-        account.save_opml(synced).await?;
+        account
+            .update_opml(|opml| {
+                *opml = crate::database::opml::sync_miniflux_account(opml, &categories, &feeds);
+                (true, ())
+            })
+            .await?;
 
+        // The full unread/starred reconcile runs on the initial sync and
+        // again on every sync until one completes. Keying it on the
+        // last-fetch stamp alone (which step 3 commits before step 4 runs)
+        // meant a first sync that failed in step 4 never retried it.
         let is_initial_sync = account
             .db_info_get("miniflux-last-article-fetch")
             .await?
-            .is_none();
+            .is_none_or(|v| v.is_empty())
+            || account
+                .db_info_get(MINIFLUX_FULL_STATUS_RECONCILED_KEY)
+                .await?
+                .is_none_or(|v| v.is_empty());
 
         // 2. Send article status (local -> remote). A failed send must
         // not block the article fetch.
@@ -1374,6 +1516,9 @@ impl MinifluxAccountDelegate {
         // entries those sets reference.
         if is_initial_sync {
             self.reconcile_all_article_statuses(account).await?;
+            account
+                .db_info_set(MINIFLUX_FULL_STATUS_RECONCILED_KEY, "1")
+                .await?;
         }
 
         // 5. Missing-article backfill.
@@ -1508,13 +1653,18 @@ impl AccountDelegate for MinifluxAccountDelegate {
                                 .await?;
                             // Stamp the folder's external id so this
                             // and future feeds land in the same one.
-                            let mut opml = account.load_opml().await?;
-                            if let Some(existing) =
-                                opml.folders.iter_mut().find(|f| &f.name == name)
-                            {
-                                existing.external_id = Some(category.category_id.to_string());
-                            }
-                            account.save_opml(opml).await?;
+                            let category_id = category.category_id.to_string();
+                            account
+                                .update_opml(|opml| {
+                                    match opml.folders.iter_mut().find(|f| &f.name == name) {
+                                        Some(existing) => {
+                                            existing.external_id = Some(category_id);
+                                            (true, ())
+                                        }
+                                        None => (false, ()),
+                                    }
+                                })
+                                .await?;
                             category.category_id
                         }
                     }

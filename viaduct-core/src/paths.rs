@@ -31,8 +31,30 @@ pub fn inoreader_app_config_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("inoreader.json"))
 }
 
+/// The local account's subscription list.
 pub fn opml_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("local.opml"))
+}
+
+/// The subscription list for one account kind: `local.opml` for the local
+/// account, `inoreader.opml` / `miniflux.opml` for the sync accounts. Each
+/// account has its own file because a sync account's reconcile is
+/// server-authoritative: sharing `local.opml` meant signing in to a sync
+/// account replaced the local subscriptions with the server's list.
+pub fn account_opml_path(kind: AccountKind) -> Result<PathBuf> {
+    Ok(match kind {
+        AccountKind::Local => opml_path()?,
+        AccountKind::Inoreader => data_dir()?.join("inoreader.opml"),
+        AccountKind::Miniflux => data_dir()?.join("miniflux.opml"),
+    })
+}
+
+/// Which backend an account syncs with; picks its subscription file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountKind {
+    Local,
+    Inoreader,
+    Miniflux,
 }
 
 /// v2.7.0 — JSON store for user-defined Smart Feeds. Sits beside the

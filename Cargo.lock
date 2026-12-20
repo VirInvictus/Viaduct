@@ -3601,6 +3601,7 @@ dependencies = [
  "ashpd 0.10.3",
  "chrono",
  "crossbeam-channel",
+ "encoding_rs",
  "lru",
  "md-5",
  "oo7",
