@@ -117,8 +117,15 @@ pub(crate) mod imp {
         pub restoring_selection: std::cell::Cell<bool>,
         /// Set when Next Unread moved the sidebar on to another feed: once
         /// that feed's timeline and statuses load, its first unread
-        /// article is selected.
-        pub pending_first_unread: std::cell::Cell<bool>,
+        /// article is selected. The value carries the
+        /// `selection_fetch_generation` the auto-jump rides on: `Some(0)`
+        /// is the unattached marker the advance leaves for the
+        /// selection-changed handler, `Some(g)` is attached to that
+        /// handler's fetch, and any other fetch (a manual click while the
+        /// jump is in flight) supersedes it. Clearing at the supersede
+        /// and at the attached fetch's drop site keeps a dropped Next
+        /// Unread from auto-selecting into an unrelated timeline.
+        pub pending_first_unread: std::cell::Cell<Option<u64>>,
         /// Phase 20c: once the user presses F9, they own the sidebar's
         /// visibility and width-driven auto-collapse stops touching it.
         pub sidebar_manual_override: std::cell::Cell<bool>,
@@ -659,6 +666,16 @@ impl ViaductWindow {
                 let imp = window.imp();
                 let g = imp.selection_fetch_generation.get().wrapping_add(1);
                 imp.selection_fetch_generation.set(g);
+                // A Next-Unread selection hands its pending auto-jump to
+                // this fetch (`Some(0)` is the unattached marker the
+                // advance left); any other click while a jump is already
+                // in flight supersedes it, or the jump would fire on the
+                // clicked feed instead of the one Next Unread chose.
+                match imp.pending_first_unread.get() {
+                    Some(0) => imp.pending_first_unread.set(Some(g)),
+                    Some(_) => imp.pending_first_unread.set(None),
+                    None => {}
+                }
                 g
             } else {
                 return;
@@ -683,6 +700,13 @@ impl ViaductWindow {
                 if let Some(window) = window_weak_for_fetch.upgrade() {
                     let current = window.imp().selection_fetch_generation.get();
                     if current != generation {
+                        // The auto-jump flag rides this fetch; a newer
+                        // click superseded the whole intent, so drop the
+                        // flag with it instead of letting the next
+                        // unrelated timeline load fire it.
+                        if window.imp().pending_first_unread.get() == Some(generation) {
+                            window.imp().pending_first_unread.set(None);
+                        }
                         tracing::info!(
                             target: "viaduct::perf",
                             item = %item_label,
@@ -725,7 +749,7 @@ impl ViaductWindow {
                         let populate_ms = populate_at.elapsed().as_millis();
 
                         let status_at = std::time::Instant::now();
-                        if window.imp().pending_first_unread.replace(false) {
+                        if window.imp().pending_first_unread.take().is_some() {
                             let weak = window.downgrade();
                             timeline.refresh_statuses_then(account.clone(), move || {
                                 if let Some(window) = weak.upgrade() {
@@ -1131,9 +1155,11 @@ impl ViaductWindow {
         }
         let showing_search = self.imp().timeline_view.get().is_searching();
         if dir == Direction::Next && !showing_search {
-            self.imp().pending_first_unread.set(true);
+            // `Some(0)` marks the intent unattached; the selection-changed
+            // fetch this triggers attaches its generation.
+            self.imp().pending_first_unread.set(Some(0));
             if !self.imp().sidebar_view.get().select_next_unread_feed() {
-                self.imp().pending_first_unread.set(false);
+                self.imp().pending_first_unread.set(None);
             }
         }
     }
