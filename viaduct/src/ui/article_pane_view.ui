@@ -18,10 +18,6 @@
         <attribute name="action">win.share-email</attribute>
       </item>
       <item>
-        <attribute name="label" translatable="yes">Save to Pocket</attribute>
-        <attribute name="action">win.share-pocket</attribute>
-      </item>
-      <item>
         <attribute name="label" translatable="yes">Save to Instapaper</attribute>
         <attribute name="action">win.share-instapaper</attribute>
       </item>

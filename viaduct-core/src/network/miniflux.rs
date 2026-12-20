@@ -12,7 +12,7 @@
 // arrives as explicit parameters — the delegate owns the version state.
 
 use crate::error::{NetworkError, Result, ViaductError};
-use crate::network::http::{build_default_client, read_error_body_excerpt};
+use crate::network::http::{build_api_client, read_error_body_excerpt, sensitive_header};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
@@ -46,10 +46,11 @@ const FEED_ALREADY_EXISTS_MESSAGE: &str = "already exists";
 /// `.minifluxAPIToken` / `.minifluxBasic` Secrets cases. The API token
 /// is the recommended path; Basic exists for servers/clients that
 /// prefer it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum MinifluxCredentials {
-    /// `Authorization: Bearer <token>` (a Miniflux API token generated
-    /// in the server's settings page). `username` is what the user
+    /// An API token generated in the server's settings page, sent in the
+    /// `X-Auth-Token` header, the one Miniflux's API reference documents
+    /// for API keys (it used to go out as `Authorization: Bearer`). `username` is what the user
     /// typed; `validate_credentials` fills it from `/v1/me` when empty,
     /// like upstream.
     ApiToken { username: String, token: String },
@@ -57,10 +58,32 @@ pub enum MinifluxCredentials {
     Basic { username: String, password: String },
 }
 
+/// Debug output names the kind and the username, never the secret.
+impl std::fmt::Debug for MinifluxCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiToken { username, .. } => f
+                .debug_struct("ApiToken")
+                .field("username", username)
+                .field("token", &"<redacted>")
+                .finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
 impl MinifluxCredentials {
     fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::ApiToken { token, .. } => request.bearer_auth(token),
+            Self::ApiToken { token, .. } => match sensitive_header(token) {
+                Some(value) => request.header("X-Auth-Token", value),
+                // Not a valid header value: let reqwest report the error.
+                None => request.header("X-Auth-Token", token.as_str()),
+            },
             Self::Basic { username, password } => request.basic_auth(username, Some(password)),
         }
     }
@@ -402,7 +425,7 @@ impl MinifluxAPICaller {
             // Inoreader's factory shares the UA, TLS, and pool config;
             // a Miniflux account talks to exactly one self-hosted host,
             // so the default pool is fine.
-            client: build_default_client().unwrap_or_else(|_| reqwest::Client::new()),
+            client: build_api_client().unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
@@ -901,6 +924,12 @@ impl MinifluxAPICaller {
     /// starred state differs. Not atomic — a change made elsewhere
     /// between the fetch and the toggle gets flipped — exactly as
     /// upstream documents.
+    ///
+    /// Returns the ids whose state couldn't be confirmed (the fallback
+    /// fetched an entry that carried no `starred` field), so the caller
+    /// keeps them queued for the next sync. They used to count as sent,
+    /// and the queued change was dropped although nothing had changed on
+    /// the server. An entry the server no longer has counts as done.
     pub async fn update_entries_starred(
         &self,
         endpoint: &Url,
@@ -908,9 +937,9 @@ impl MinifluxAPICaller {
         entry_ids: &[i64],
         starred: bool,
         supports_batch_starred: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         if entry_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if supports_batch_starred {
             let payload = MinifluxUpdateEntriesPayload {
@@ -918,30 +947,32 @@ impl MinifluxAPICaller {
                 status: None,
                 starred: Some(starred),
             };
-            self.update_entries(endpoint, credentials, payload).await
-        } else {
-            for entry_id in entry_ids {
-                let Some(entry) = self
-                    .retrieve_entry(endpoint, credentials, *entry_id)
-                    .await?
-                else {
-                    continue;
-                };
-                // Unknown state can't be toggled safely, and the correct
-                // state needs no toggle.
-                let Some(entry_starred) = entry.starred else {
-                    continue;
-                };
-                if entry_starred == starred {
-                    continue;
-                }
-                let url = api_url(endpoint, &format!("entries/{entry_id}/bookmark"), &[])?;
-                let request = credentials.apply(self.client.put(url));
-                self.expect_success(request.send().await.map_err(http_err)?)
-                    .await?;
-            }
-            Ok(())
+            self.update_entries(endpoint, credentials, payload).await?;
+            return Ok(Vec::new());
         }
+        let mut unconfirmed = Vec::new();
+        for entry_id in entry_ids {
+            let Some(entry) = self
+                .retrieve_entry(endpoint, credentials, *entry_id)
+                .await?
+            else {
+                continue;
+            };
+            // Unknown state can't be toggled safely; keep it for a retry.
+            let Some(entry_starred) = entry.starred else {
+                unconfirmed.push(*entry_id);
+                continue;
+            };
+            // The correct state needs no toggle.
+            if entry_starred == starred {
+                continue;
+            }
+            let url = api_url(endpoint, &format!("entries/{entry_id}/bookmark"), &[])?;
+            let request = credentials.apply(self.client.put(url));
+            self.expect_success(request.send().await.map_err(http_err)?)
+                .await?;
+        }
+        Ok(unconfirmed)
     }
 
     async fn update_entries(

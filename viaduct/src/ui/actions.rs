@@ -70,7 +70,6 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     // v2.6.25 share / send-to surface.
     register(window, "copy-title-and-url", |w| w.act_copy_title_and_url());
     register(window, "share-email", |w| w.act_share_email());
-    register(window, "share-pocket", |w| w.act_share_pocket());
     register(window, "share-instapaper", |w| w.act_share_instapaper());
 
     // v2.7.0 — custom Smart Feeds.
@@ -108,6 +107,7 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     register(window, "import-opml", |w| w.act_import_opml());
     register(window, "export-opml", |w| w.act_export_opml());
     register(window, "about", |w| w.act_about());
+    register(window, "quit", |w| w.act_quit());
 
     if crate::is_debug_mode() {
         // Debug
@@ -162,6 +162,7 @@ pub fn install(window: &ViaductWindow, app: &gtk::Application) {
     app.set_accels_for_action("win.focus-article", &["F6"]);
     app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
     app.set_accels_for_action("win.shortcuts", &["<Ctrl>question"]);
+    app.set_accels_for_action("win.quit", &["<Ctrl>q"]);
 
     // While a text field has the focus (the search field, a rename), the
     // bare keys are typing: take their accelerators off, and put them

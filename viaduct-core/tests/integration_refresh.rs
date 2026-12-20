@@ -126,4 +126,34 @@ async fn test_account_update_feed_integration() {
         .sync_with_remote()
         .await
         .expect("sync_with_remote is a no-op Ok for a local account");
+
+    // Articles a sync stores for the first time are counted per feed for
+    // the refresh cycle's new-article notifications (Miniflux's never
+    // fired), once each: a re-sync of the same entry isn't new.
+    let synced = viaduct_core::models::Article {
+        article_id: "4242".to_string(),
+        feed_id: "7".to_string(),
+        title: Some("Synced".to_string()),
+        content_html: None,
+        content_text: None,
+        url: None,
+        external_url: None,
+        summary: None,
+        image_url: None,
+        date_published: Some(Utc::now()),
+        date_modified: None,
+        authors: Vec::new(),
+        attachments: Vec::new(),
+    };
+    account
+        .upsert_synced_articles(vec![synced.clone()], false)
+        .await
+        .unwrap();
+    account
+        .upsert_synced_articles(vec![synced], false)
+        .await
+        .unwrap();
+    let counts = account.take_synced_new_counts();
+    assert_eq!(counts.get("7"), Some(&1));
+    assert!(account.take_synced_new_counts().is_empty(), "taking drains");
 }

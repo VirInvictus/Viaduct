@@ -187,6 +187,10 @@ pub enum ArticlesDbOp {
     /// introduced for Miniflux 404 missing-article backfill so server-deleted
     /// entries stop being re-requested forever). Empty input is a no-op.
     DeleteStatuses(Vec<String>, oneshot::Sender<Result<usize>>),
+    /// Drop articles whose id isn't a decimal sync-service id (the old
+    /// hashed Inoreader rows) in the given feeds, keeping starred ones, and
+    /// their orphaned statuses. Returns the articles removed.
+    DeleteNonDecimalArticles(Vec<String>, oneshot::Sender<Result<usize>>),
     UpsertStatuses(Vec<ArticleStatus>, oneshot::Sender<Result<()>>),
     FetchByFeed(
         String,
@@ -258,6 +262,11 @@ pub enum ArticlesDbOp {
         crate::smart_feeds::SmartFeedRules,
         SortOrder,
         oneshot::Sender<Result<Vec<Article>>>,
+    ),
+    /// Unread articles matching a user-defined Smart Feed, for its badge.
+    CountSmartFeedUnread(
+        crate::smart_feeds::SmartFeedRules,
+        oneshot::Sender<Result<i64>>,
     ),
     UpdateFeed {
         feed_id: String,
@@ -354,6 +363,40 @@ fn parsed_to_article(p: &ParsedItem, feed_id: &str) -> Article {
     }
 }
 
+/// Insert-or-update for one article row, shared by every article write.
+///
+/// This must stay an `ON CONFLICT ... DO UPDATE` upsert and never become
+/// `INSERT OR REPLACE`. REPLACE resolves the conflict by deleting the old
+/// row without firing `articles_ad` (SQLite skips delete triggers for
+/// REPLACE unless `recursive_triggers` is on), so the external-content
+/// `search` index kept an entry for a rowid that no longer existed and
+/// every later FTS5 query failed with "database disk image is malformed".
+/// The upsert keeps the rowid and fires `articles_au`, which swaps the
+/// index entry in place.
+const ARTICLE_UPSERT_SQL: &str = "INSERT INTO articles (
+        article_id, feed_id, title, content_html, content_text,
+        url, external_url, summary, image_url, date_published, date_modified,
+        authors, attachments
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(article_id) DO UPDATE SET
+        feed_id = excluded.feed_id,
+        title = excluded.title,
+        content_html = excluded.content_html,
+        content_text = excluded.content_text,
+        url = excluded.url,
+        external_url = excluded.external_url,
+        summary = excluded.summary,
+        image_url = excluded.image_url,
+        date_published = excluded.date_published,
+        date_modified = excluded.date_modified,
+        authors = excluded.authors,
+        attachments = excluded.attachments";
+
+/// `db_info` key recording that the search index was rebuilt after the
+/// `INSERT OR REPLACE` corruption fix. Databases written before it may hold
+/// index entries for rows that no longer exist.
+const SEARCH_REBUILT_KEY: &str = "search-index-rebuilt-v1";
+
 pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
@@ -440,6 +483,15 @@ pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS statuses_date_arrived_idx
             ON statuses (date_arrived, article_id);
 
+        -- Every feed and folder view, every per-feed refresh and the
+        -- unread-count round filter articles by feed_id, and without an
+        -- index each one scanned the whole table (about 17 ms per feed at
+        -- 100,000 articles, so ~17 s of database time for a 1,000-feed
+        -- refresh). Analog of upstream's
+        -- `articles_feedID_datePublished_articleID`.
+        CREATE INDEX IF NOT EXISTS articles_feed_id_idx
+            ON articles (feed_id, date_published, article_id);
+
         CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
             article_id UNINDEXED,
             title,
@@ -493,6 +545,14 @@ pub(crate) fn setup_schema(conn: &Connection) -> Result<()> {
     {
         return Err(e.into());
     }
+
+    // One-time repair of search indexes damaged by the old `INSERT OR
+    // REPLACE` writes (see `ARTICLE_UPSERT_SQL`). `rebuild` regenerates the
+    // external-content index from `articles`, dropping stale entries.
+    if db_info_get(conn, SEARCH_REBUILT_KEY)?.is_none() {
+        conn.execute("INSERT INTO search(search) VALUES ('rebuild')", [])?;
+        db_info_set(conn, SEARCH_REBUILT_KEY, "1")?;
+    }
     Ok(())
 }
 
@@ -509,6 +569,10 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
         } => {
             let res = upsert_synced_articles(conn, articles, default_read);
             let _ = reply.send(res);
+        }
+        ArticlesDbOp::DeleteNonDecimalArticles(feed_ids, tx) => {
+            let res = delete_non_decimal_articles(conn, &feed_ids);
+            let _ = tx.send(res);
         }
         ArticlesDbOp::DeleteStatuses(ids, tx) => {
             let res = delete_statuses(conn, &ids);
@@ -568,6 +632,10 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
         }
         ArticlesDbOp::FetchToday(sort, limit, tx) => {
             let res = fetch_today(conn, sort, limit);
+            let _ = tx.send(res);
+        }
+        ArticlesDbOp::CountSmartFeedUnread(rules, tx) => {
+            let res = count_smart_feed_unread(conn, &rules);
             let _ = tx.send(res);
         }
         ArticlesDbOp::FetchSmartFeed(rules, sort, tx) => {
@@ -645,13 +713,7 @@ pub(crate) fn handle_op(conn: &mut Connection, op: ArticlesDbOp) {
 fn batch_insert(conn: &mut Connection, articles: Vec<Article>) -> Result<()> {
     let tx = conn.transaction()?;
     {
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
 
         let mut author_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO authors (name, url, avatar_url, email) VALUES (?, ?, ?, ?)",
@@ -727,13 +789,7 @@ fn upsert_synced_articles(
         let mut exists_stmt =
             tx.prepare_cached("SELECT 1 FROM articles WHERE article_id = ?1 LIMIT 1")?;
 
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
 
         let mut status_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO statuses (article_id, read, starred, date_arrived)
@@ -805,6 +861,36 @@ fn upsert_synced_articles(
     }
     tx.commit()?;
     Ok(per_feed_new)
+}
+
+/// See `ArticlesDbOp::DeleteNonDecimalArticles`. Sync-service ids are
+/// signed decimal integers; the hashed ids are 32 hex digits.
+fn delete_non_decimal_articles(conn: &mut Connection, feed_ids: &[String]) -> Result<usize> {
+    if feed_ids.is_empty() {
+        return Ok(0);
+    }
+    const CHUNK: usize = 500;
+    let tx = conn.transaction()?;
+    let mut removed = 0;
+    for chunk in feed_ids.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "DELETE FROM articles
+             WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
+               AND feed_id IN ({placeholders})
+               AND article_id NOT IN (SELECT article_id FROM statuses WHERE starred = 1)"
+        );
+        removed += tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
+    }
+    tx.execute(
+        "DELETE FROM statuses
+         WHERE (ltrim(article_id, '-') GLOB '*[^0-9]*' OR article_id = '')
+           AND starred = 0
+           AND article_id NOT IN (SELECT article_id FROM articles)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 fn delete_statuses(conn: &mut Connection, ids: &[String]) -> Result<usize> {
@@ -1306,6 +1392,22 @@ fn fetch_smart_feed(
     Ok(articles)
 }
 
+/// Unread articles matching `rules` (a missing status row counts as unread).
+fn count_smart_feed_unread(
+    conn: &mut Connection,
+    rules: &crate::smart_feeds::SmartFeedRules,
+) -> Result<i64> {
+    let (where_clause, params) = crate::smart_feeds::build_where(rules);
+    let sql = format!(
+        "SELECT COUNT(*) FROM articles a \
+         LEFT JOIN statuses s ON a.article_id = s.article_id \
+         WHERE ({where_clause}) AND COALESCE(s.read, 0) = 0"
+    );
+    let bind_params: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+    Ok(conn.query_row(&sql, rusqlite::params_from_iter(bind_params), |r| r.get(0))?)
+}
+
 fn search(conn: &mut Connection, query: &str) -> Result<Vec<Article>> {
     let mut stmt = conn.prepare(
         "SELECT a.* FROM articles a
@@ -1321,8 +1423,11 @@ fn search(conn: &mut Connection, query: &str) -> Result<Vec<Article>> {
     Ok(articles)
 }
 
-/// Search + FTS5 `snippet()` fragment. Optional `feed_filter` restricts matches
-/// to a single feed (used by the "this feed" scope toggle in the UI).
+/// Search + FTS5 `snippet()` fragment, best 1,000 matches (the timeline's
+/// own cap, `TIMELINE_FETCH_LIMIT`). Unlimited, the first typed letter
+/// (a prefix query) loaded nearly every article, bodies included.
+/// Optional `feed_filter` restricts matches to a single feed (used by the
+/// "this feed" scope toggle in the UI).
 ///
 /// Column index `-1` lets FTS5 pick the best-matching column (title or body);
 /// empty start/end markers mean the snippet is plain text suitable for a
@@ -1337,13 +1442,15 @@ fn search_with_snippets(
          FROM search
          INNER JOIN articles a ON a.article_id = search.article_id
          WHERE search MATCH ?1 AND a.feed_id = ?2
-         ORDER BY rank"
+         ORDER BY rank
+         LIMIT 1000"
     } else {
         "SELECT a.*, snippet(search, -1, '', '', '…', 10) AS snip
          FROM search
          INNER JOIN articles a ON a.article_id = search.article_id
          WHERE search MATCH ?1
-         ORDER BY rank"
+         ORDER BY rank
+         LIMIT 1000"
     };
 
     let mut stmt = conn.prepare(sql)?;
@@ -1567,13 +1674,7 @@ fn update_feed(
         let stale_cutoff = Utc::now() - Duration::days(STALE_INTERVAL_DAYS);
         let now = Utc::now();
 
-        let mut article_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO articles (
-                article_id, feed_id, title, content_html, content_text,
-                url, external_url, summary, image_url, date_published, date_modified,
-                authors, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
+        let mut article_stmt = tx.prepare_cached(ARTICLE_UPSERT_SQL)?;
         let mut status_stmt = tx.prepare_cached(
             "INSERT INTO statuses (article_id, read, starred, date_arrived)
              VALUES (?, ?, 0, ?)
@@ -1771,6 +1872,24 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open in-memory");
         setup_schema(&conn).expect("schema");
         conn
+    }
+
+    /// Feed views filter by feed_id; the planner must use the index rather
+    /// than scan the whole table.
+    #[test]
+    fn feed_queries_use_the_feed_id_index() {
+        let conn = in_memory();
+        let plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT * FROM articles WHERE feed_id = 'f'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("articles_feed_id_idx")),
+            "{plan:?}"
+        );
     }
 
     /// `local_midnight_utc_seconds()` must agree with a manual
@@ -3251,6 +3370,171 @@ mod tests {
                 Some("alpha body".to_string()),
                 Some("\n\n alpha body".to_string())
             ]
+        );
+    }
+
+    fn fts_article(id: &str, title: &str, body: &str) -> Article {
+        Article {
+            article_id: id.to_string(),
+            feed_id: "feed".to_string(),
+            title: Some(title.to_string()),
+            content_html: Some(format!("<p>{body}</p>")),
+            content_text: Some(body.to_string()),
+            url: None,
+            external_url: None,
+            summary: None,
+            image_url: None,
+            date_published: None,
+            date_modified: None,
+            authors: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn fts_integrity_ok(conn: &Connection) -> bool {
+        conn.execute(
+            "INSERT INTO search(search, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .is_ok()
+    }
+
+    /// Rewriting a stored article (same id, new text) used to go through
+    /// `INSERT OR REPLACE`, which left a stale entry in the external-content
+    /// search index; every search afterwards failed with "database disk
+    /// image is malformed". All three write paths must keep the index valid.
+    #[test]
+    fn rewriting_an_article_keeps_search_working() {
+        let mut conn = in_memory();
+        batch_insert(
+            &mut conn,
+            vec![fts_article("a1", "Original", "first zebra")],
+        )
+        .unwrap();
+        batch_insert(
+            &mut conn,
+            vec![fts_article("a1", "Changed", "second giraffe")],
+        )
+        .unwrap();
+        upsert_synced_articles(
+            &mut conn,
+            vec![fts_article("a1", "Synced", "third okapi")],
+            false,
+        )
+        .unwrap();
+        assert!(fts_integrity_ok(&conn), "search index must stay consistent");
+        let hits = search(&mut conn, "okapi").expect("search must not fail");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title.as_deref(), Some("Synced"));
+        assert!(search(&mut conn, "zebra").unwrap().is_empty());
+        assert!(search(&mut conn, "giraffe").unwrap().is_empty());
+        assert_eq!(
+            search_with_snippets(&mut conn, "okapi", None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A database damaged by the old REPLACE writes is repaired once when the
+    /// schema is set up.
+    #[test]
+    fn setup_schema_rebuilds_a_damaged_search_index() {
+        let mut conn = in_memory();
+        batch_insert(&mut conn, vec![fts_article("a1", "Old", "old words")]).unwrap();
+        // Reproduce the old write path and forget the repair stamp.
+        conn.execute(
+            "INSERT OR REPLACE INTO articles (article_id, feed_id, title, content_text)
+             VALUES ('a1', 'feed', 'New', 'fresh words')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM db_info WHERE key = ?1", [SEARCH_REBUILT_KEY])
+            .unwrap();
+        assert!(!fts_integrity_ok(&conn), "precondition: index is damaged");
+        setup_schema(&conn).unwrap();
+        assert!(fts_integrity_ok(&conn));
+        assert_eq!(search(&mut conn, "fresh").unwrap().len(), 1);
+        assert!(search(&mut conn, "old").unwrap().is_empty());
+    }
+
+    /// The one-time Inoreader id move drops hashed rows in the account's
+    /// own feeds and keeps decimal ids, starred rows and other feeds.
+    #[test]
+    fn delete_non_decimal_articles_keeps_sync_service_ids() {
+        let mut conn = in_memory();
+        let hashed = article_id_for("feed/https://example.com/", "123");
+        let starred = article_id_for("feed/https://example.com/", "456");
+        let mut local = fts_article(
+            &article_id_for("https://local.example/feed", "g"),
+            "local",
+            "local",
+        );
+        local.feed_id = "https://local.example/feed".to_string();
+        batch_insert(
+            &mut conn,
+            vec![
+                fts_article("1234567890", "kept", "kept"),
+                fts_article("-42", "negative kept", "kept"),
+                fts_article(&hashed, "dropped", "dropped"),
+                fts_article(&starred, "starred kept", "kept"),
+                local,
+            ],
+        )
+        .unwrap();
+        for (id, star) in [(&hashed, 0), (&starred, 1)] {
+            conn.execute(
+                "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES (?1, 0, ?2, 0)",
+                rusqlite::params![id, star],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            delete_non_decimal_articles(&mut conn, &["feed".to_string()]).unwrap(),
+            1
+        );
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 4);
+        let statuses: Vec<String> = conn
+            .prepare("SELECT article_id FROM statuses")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(statuses, vec![starred]);
+        assert_eq!(delete_non_decimal_articles(&mut conn, &[]).unwrap(), 0);
+    }
+
+    /// A custom Smart Feed's badge counts its unread matches.
+    #[test]
+    fn count_smart_feed_unread_counts_only_unread_matches() {
+        use crate::smart_feeds::{Condition, SmartFeedRules};
+        let mut conn = in_memory();
+        batch_insert(
+            &mut conn,
+            vec![
+                fts_article("1", "a", "a"),
+                fts_article("2", "b", "b"),
+                fts_article("3", "c", "c"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO statuses (article_id, read, starred, date_arrived) VALUES
+             ('1', 0, 1, 0), ('2', 1, 1, 0), ('3', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let starred = SmartFeedRules {
+            conditions: vec![Condition::Starred { starred: true }],
+        };
+        assert_eq!(count_smart_feed_unread(&mut conn, &starred).unwrap(), 1);
+        assert_eq!(
+            count_smart_feed_unread(&mut conn, &SmartFeedRules::default()).unwrap(),
+            2
         );
     }
 }

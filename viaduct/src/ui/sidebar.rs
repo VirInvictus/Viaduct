@@ -550,7 +550,7 @@ pub fn setup_sidebar_list_view(
         let badge_mode = crate::preferences::settings()
             .map(|s| crate::preferences::unread_count_display(&s))
             .unwrap_or(crate::preferences::UnreadCountDisplay::Count);
-        apply_unread_badge(&badge, node.unread_count(), badge_mode);
+        apply_unread_badge(&badge, badge_count(&node), badge_mode);
 
         // Re-render the badge whenever the node's unread count flips. Same
         // pattern as ArticleNode/notify::read in the timeline factory: id
@@ -562,7 +562,7 @@ pub fn setup_sidebar_list_view(
                 let mode = crate::preferences::settings()
                     .map(|s| crate::preferences::unread_count_display(&s))
                     .unwrap_or(crate::preferences::UnreadCountDisplay::Count);
-                apply_unread_badge(&badge, node.unread_count(), mode);
+                apply_unread_badge(&badge, badge_count(node), mode);
             }
         });
         unsafe {
@@ -595,6 +595,27 @@ pub fn setup_sidebar_list_view(
 /// hidden; zero unread hides in every mode, as it always has). The
 /// accessible label always carries the number so dot/hidden modes still
 /// announce "N unread" (NNW `f74e6e220` / `813ae7b33`).
+/// The count a row's badge shows. The two section headers show none, as in
+/// NNW: their total is the sum of their rows, and Today, All Unread and
+/// Starred overlap, so the Smart Feeds header counted most articles twice
+/// (1,219 unread showed as 2,438).
+fn badge_count(node: &TreeNode) -> u32 {
+    let is_section_header = node
+        .represented_object()
+        .and_then(|obj| obj.downcast_ref::<SidebarItem>().cloned())
+        .is_some_and(|item| {
+            matches!(
+                item,
+                SidebarItem::SmartFeedGroup | SidebarItem::CustomSmartFeedsGroup
+            )
+        });
+    if is_section_header {
+        0
+    } else {
+        node.unread_count()
+    }
+}
+
 fn apply_unread_badge(
     badge: &gtk::Label,
     count: u32,

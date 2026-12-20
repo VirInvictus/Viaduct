@@ -601,6 +601,12 @@ impl ArticlePaneView {
         // `extractedArticle == nil` gate; `from_raw` is that gate).
         let title_in_content =
             from_raw && article_renderer::content_includes_title(state.feed_url.as_deref());
+        // The header shows the reader's local time, like the timeline's
+        // relative dates; formatting the stored UTC value directly put a
+        // 7:00 AM post in UTC-5 at "12:00 PM".
+        let published = state
+            .date_published
+            .map(|d| d.with_timezone(&chrono::Local));
         let subs = article_renderer::ArticleSubstitutions {
             // NNW sanitizedTitle port (v3.2.0): the harmless inline
             // subset (<em>, <b>, <abbr>…) renders as markup instead of
@@ -622,40 +628,31 @@ impl ArticlePaneView {
             },
             feed_link_title: article_renderer::escape_html(&state.feed_link_title),
             byline: article_renderer::escape_html(&state.byline),
-            datetime_long: state
-                .date_published
+            datetime_long: published
                 .map(|d| d.format("%A, %B %e, %Y at %l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            datetime_medium: state
-                .date_published
+            datetime_medium: published
                 .map(|d| d.format("%b %e, %Y at %l:%M %p").to_string())
                 .unwrap_or_default(),
-            datetime_short: state
-                .date_published
+            datetime_short: published
                 .map(|d| d.format("%-m/%-d/%y, %l:%M %p").to_string())
                 .unwrap_or_default(),
-            date_long: state
-                .date_published
+            date_long: published
                 .map(|d| d.format("%A, %B %e, %Y").to_string())
                 .unwrap_or_default(),
-            date_medium: state
-                .date_published
+            date_medium: published
                 .map(|d| d.format("%b %e, %Y").to_string())
                 .unwrap_or_default(),
-            date_short: state
-                .date_published
+            date_short: published
                 .map(|d| d.format("%-m/%-d/%y").to_string())
                 .unwrap_or_default(),
-            time_long: state
-                .date_published
+            time_long: published
                 .map(|d| d.format("%l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            time_medium: state
-                .date_published
+            time_medium: published
                 .map(|d| d.format("%l:%M:%S %p").to_string())
                 .unwrap_or_default(),
-            time_short: state
-                .date_published
+            time_short: published
                 .map(|d| d.format("%l:%M %p").to_string())
                 .unwrap_or_default(),
             external_link: String::new(),
@@ -676,14 +673,23 @@ impl ArticlePaneView {
             let Some(url) = url else { return };
             let weak = self.downgrade();
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let requested = url.clone();
             crate::spawn_on_runtime(async move {
                 let result = crate::ui::reader_view::extract(&url, raw.as_deref()).await;
                 let _ = tx.send(result);
             });
+            // The extraction can outlive the article: pressing j while it
+            // runs selects another one. Its result belongs only to the
+            // article it was started for.
+            let still_showing = move |view: &Self| {
+                view.imp().display.borrow().article_url.as_deref() == Some(requested.as_str())
+            };
             glib::spawn_future_local(async move {
                 match rx.await {
                     Ok(Ok(extracted)) => {
-                        if let Some(view) = weak.upgrade() {
+                        if let Some(view) = weak.upgrade()
+                            && still_showing(&view)
+                        {
                             view.imp().display.borrow_mut().extracted_html = Some(extracted);
                             if view.imp().reader_btn.is_active() {
                                 view.render_article_body();
@@ -692,7 +698,9 @@ impl ArticlePaneView {
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(?e, "reader view extraction failed");
-                        if let Some(view) = weak.upgrade() {
+                        if let Some(view) = weak.upgrade()
+                            && still_showing(&view)
+                        {
                             view.imp().reader_btn.set_active(false);
                         }
                     }
