@@ -653,7 +653,15 @@ impl InoreaderAccountDelegate {
         }
 
         // 4. Refresh Missing Articles
-        let missing_ids = account.fetch_missing_article_ids().await?;
+        let mut missing_ids = account.fetch_missing_article_ids().await?;
+        // Per-cycle budget, the same shape as the Miniflux delegate's:
+        // the read-history step can queue months of ids on the migration
+        // cycle, and an uncapped loop turns that into thousands of
+        // `retrieve_entries` calls in one refresh (long cycle, quota
+        // burn, an extended pause-on-429 stretch). The missing set is
+        // recomputed every cycle, so truncating carries the remainder
+        // forward.
+        missing_ids.truncate(MISSING_ARTICLES_FETCH_LIMIT);
         if !missing_ids.is_empty() {
             for chunk in missing_ids.chunks(100) {
                 let entries = self.caller.retrieve_entries(auth_token, chunk).await?;
