@@ -267,8 +267,11 @@ pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Fee
     };
     let mut added: Vec<Feed> = Vec::new();
 
-    // Where each known feed currently lives, by url. A feed is either at
-    // the top level or inside one folder; the tree never duplicates one.
+    // Where each known feed currently lives, by url: first occurrence
+    // wins. Local trees never duplicate a feed; an Inoreader reconcile
+    // can (multi-category grouping), and the move arm below removes the
+    // first occurrence, with the next server reconcile healing any
+    // residue — local-account imports never meet that shape.
     #[derive(Clone, Copy, PartialEq)]
     enum Placement {
         Standalone,

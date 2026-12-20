@@ -2314,8 +2314,12 @@ impl ViaductWindow {
             match rx.await {
                 Ok(Ok(added)) => {
                     let count = added.len();
+                    // "new" is the honest word: a folder-only import
+                    // lands here with 0 but has reshaped the tree (the
+                    // rebuild below shows it), and plain "Imported 0
+                    // feeds." would read as nothing happened.
                     window.show_toast(&format!(
-                        "Imported {} feed{}.",
+                        "Imported {} new feed{}.",
                         count,
                         if count == 1 { "" } else { "s" }
                     ));

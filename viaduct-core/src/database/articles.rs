@@ -29,6 +29,13 @@ pub const DEFAULT_RETENTION_DAYS: i64 = 30;
 /// queries and stay exact. `0` means unlimited (the mark-read callers).
 pub const TIMELINE_FETCH_LIMIT: i64 = 1000;
 
+/// The unread filter the per-feed (and folder) timeline queries attach:
+/// missing status rows read as unread (COALESCE 0), matching NNW. The
+/// EQP test builds its decorated-shape pin from this constant, so the
+/// pin can never silently drift from the query the builder actually
+/// runs.
+const UNREAD_FILTER_SQL: &str = " AND COALESCE((SELECT read FROM statuses WHERE statuses.article_id = articles.article_id), 0) = 0 ";
+
 /// ` LIMIT n` suffix for the timeline queries; `limit <= 0` appends
 /// nothing. Internal constant only, never caller input.
 fn limit_clause(limit: i64) -> String {
@@ -996,11 +1003,7 @@ fn fetch_by_feed(
     // index seek per row, single-table — the multi-index-OR lesson), not a
     // join, so the existing SELECT * shape and row mapper stay untouched.
     // Missing status rows read as unread (COALESCE 0), matching NNW.
-    let read_filter = if include_read {
-        ""
-    } else {
-        " AND COALESCE((SELECT read FROM statuses WHERE statuses.article_id = articles.article_id), 0) = 0 "
-    };
+    let read_filter = if include_read { "" } else { UNREAD_FILTER_SQL };
     let sql = format!(
         "SELECT * FROM articles WHERE feed_id = ?{read_filter}{}{}",
         sort.order_by_clause(),
@@ -1035,11 +1038,7 @@ fn fetch_by_feeds(
     if feed_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let read_filter = if include_read {
-        ""
-    } else {
-        " AND COALESCE((SELECT read FROM statuses WHERE statuses.article_id = articles.article_id), 0) = 0 "
-    };
+    let read_filter = if include_read { "" } else { UNREAD_FILTER_SQL };
     let mut articles: Vec<Article> = Vec::new();
     for chunk in feed_ids.chunks(500) {
         let placeholders: String = std::iter::repeat_n("?", chunk.len())
@@ -1875,8 +1874,7 @@ mod tests {
         let conn = in_memory();
         let bare = "SELECT * FROM articles WHERE feed_id = 'f'".to_string();
         let real_view = format!(
-            "SELECT * FROM articles WHERE feed_id = 'f' AND COALESCE((SELECT read FROM \
-             statuses WHERE statuses.article_id = articles.article_id), 0) = 0 {} LIMIT {}",
+            "SELECT * FROM articles WHERE feed_id = 'f'{UNREAD_FILTER_SQL}{} LIMIT {}",
             SortOrder::default().order_by_clause(),
             TIMELINE_FETCH_LIMIT
         );
