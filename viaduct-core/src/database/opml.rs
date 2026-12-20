@@ -71,7 +71,7 @@ pub struct Outline {
     pub outlines: Vec<Outline>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpmlFile {
     pub folders: Vec<Folder>,
     pub standalone_feeds: Vec<Feed>,
@@ -259,7 +259,7 @@ fn folder_to_outline(folder: &Folder) -> Outline {
 ///    a feed's `editedName` independently of OPML. We don't carry that
 ///    in OPML at all, so the dedup-by-url skip is sufficient.
 pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Feed>) {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     let mut merged = OpmlFile {
         folders: existing.folders.clone(),
@@ -267,19 +267,26 @@ pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Fee
     };
     let mut added: Vec<Feed> = Vec::new();
 
-    let mut known_urls: HashSet<String> = HashSet::new();
-    for f in &merged.standalone_feeds {
-        known_urls.insert(f.url.clone());
+    // Where each known feed currently lives, by url. A feed is either at
+    // the top level or inside one folder; the tree never duplicates one.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Placement {
+        Standalone,
+        Folder(usize),
     }
-    for folder in &merged.folders {
+    let mut placement: HashMap<String, Placement> = HashMap::new();
+    for f in &merged.standalone_feeds {
+        placement.insert(f.url.clone(), Placement::Standalone);
+    }
+    for (idx, folder) in merged.folders.iter().enumerate() {
         for f in &folder.feeds {
-            known_urls.insert(f.url.clone());
+            placement.insert(f.url.clone(), Placement::Folder(idx));
         }
     }
 
     for feed in incoming.standalone_feeds {
-        if !known_urls.contains(&feed.url) {
-            known_urls.insert(feed.url.clone());
+        if !placement.contains_key(&feed.url) {
+            placement.insert(feed.url.clone(), Placement::Standalone);
             added.push(feed.clone());
             merged.standalone_feeds.push(feed);
         }
@@ -298,15 +305,50 @@ pub fn merge_opml(existing: &OpmlFile, incoming: OpmlFile) -> (OpmlFile, Vec<Fee
             }
         };
         for feed in folder.feeds {
-            if !known_urls.contains(&feed.url) {
-                known_urls.insert(feed.url.clone());
-                added.push(feed.clone());
-                merged.folders[target_idx].feeds.push(feed);
+            match placement.get(&feed.url) {
+                None => {
+                    placement.insert(feed.url.clone(), Placement::Folder(target_idx));
+                    added.push(feed.clone());
+                    merged.folders[target_idx].feeds.push(feed);
+                }
+                // Already exactly where the import wants it: keep the
+                // row and its position (an import that changes nothing
+                // must produce an unchanged tree, or the save gate
+                // below can't tell the difference).
+                Some(&Placement::Folder(idx)) if idx == target_idx => {}
+                // Already subscribed: the stored row moves into the
+                // imported folder (its id and edited name ride along),
+                // so a folder-only import — every url already known —
+                // still reshapes the tree instead of being silently
+                // discarded.
+                Some(_) => {
+                    if let Some(stored) = take_feed_by_url(&mut merged, &feed.url) {
+                        placement.insert(feed.url.clone(), Placement::Folder(target_idx));
+                        merged.folders[target_idx].feeds.push(stored);
+                    }
+                }
             }
         }
     }
 
     (merged, added)
+}
+
+/// Remove the stored feed with this url from wherever the tree holds it
+/// (top level or any folder), keeping the stored row so an edited name
+/// survives a move. `None` means the tree no longer lists it — the
+/// placement index is rebuilt from the same tree, so this is a
+/// belt-and-braces guard rather than an expected outcome.
+fn take_feed_by_url(merged: &mut OpmlFile, url: &str) -> Option<Feed> {
+    if let Some(pos) = merged.standalone_feeds.iter().position(|f| f.url == url) {
+        return Some(merged.standalone_feeds.remove(pos));
+    }
+    for folder in &mut merged.folders {
+        if let Some(pos) = folder.feeds.iter().position(|f| f.url == url) {
+            return Some(folder.feeds.remove(pos));
+        }
+    }
+    None
 }
 
 /// Reconcile the OPML tree against a Miniflux server's categories and
@@ -1201,6 +1243,77 @@ mod tests {
         assert_eq!(merged.folders.len(), 1);
         assert_eq!(merged.folders[0].name, "New");
         assert_eq!(added.len(), 1);
+    }
+
+    #[test]
+    fn merge_moves_known_feeds_into_imported_folders() {
+        // Issue #26: a folder-only import (every url already subscribed)
+        // must reshape the tree, not get discarded because nothing new
+        // was added. The stored rows move, so an edited name rides along.
+        let mut renamed = feed("https://x", "X");
+        renamed.edited_name = Some("Ex".into());
+        let existing = OpmlFile {
+            folders: vec![Folder {
+                name: "News".into(),
+                external_id: None,
+                feeds: vec![feed("https://a", "A")],
+            }],
+            standalone_feeds: vec![renamed],
+        };
+        let incoming = OpmlFile {
+            folders: vec![Folder {
+                name: "Everything".into(),
+                external_id: None,
+                feeds: vec![
+                    feed("https://x", "X-renamed"),
+                    feed("https://a", "A-renamed"),
+                ],
+            }],
+            standalone_feeds: Vec::new(),
+        };
+        let (merged, added) = merge_opml(&existing, incoming);
+
+        // Both feeds moved into the new folder; the stored rows win over
+        // the imported names.
+        assert_eq!(merged.folders.len(), 2);
+        assert_eq!(merged.folders[1].name, "Everything");
+        let moved: Vec<&Feed> = merged.folders[1].feeds.iter().collect();
+        assert_eq!(moved.len(), 2);
+        assert_eq!(moved[0].url, "https://x");
+        assert_eq!(moved[0].edited_name.as_deref(), Some("Ex"));
+        assert_eq!(moved[1].url, "https://a");
+        assert_eq!(moved[1].name.as_deref(), Some("A"));
+        assert!(merged.standalone_feeds.is_empty());
+        assert_eq!(merged.folders[0].feeds.len(), 0);
+        // Nothing new to refresh.
+        assert!(added.is_empty());
+    }
+
+    #[test]
+    fn merge_that_changes_nothing_produces_an_unchanged_tree() {
+        // The import gate keys on tree difference: an import that is
+        // already a subset of the tree must compare equal, or a no-op
+        // import would save (and a folder-only one could never be told
+        // apart from it).
+        let existing = OpmlFile {
+            folders: vec![Folder {
+                name: "News".into(),
+                external_id: None,
+                feeds: vec![feed("https://a", "A")],
+            }],
+            standalone_feeds: vec![feed("https://x", "X")],
+        };
+        let incoming = OpmlFile {
+            folders: vec![Folder {
+                name: "News".into(),
+                external_id: None,
+                feeds: vec![feed("https://a", "A-renamed")],
+            }],
+            standalone_feeds: vec![feed("https://x", "X-renamed")],
+        };
+        let (merged, added) = merge_opml(&existing, incoming);
+        assert_eq!(merged, existing);
+        assert!(added.is_empty());
     }
 
     #[test]
