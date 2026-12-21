@@ -28,6 +28,60 @@ Current version: **v4.6.1**; the version-by-version prose in this file stops at 
 
 A full clone of NetNewsWire lives at `.netnewswire/` in this repo. **It is already there: do not re-clone, re-download, or `git submodule add` it.** Treat it as read-only reference material.
 
+> **Note on Latest Upstream Sync (December 20, 2026):**
+> The `.netnewswire` reference folder has been fast-forwarded to
+> `b29077014` (+28 commits over the prior `7eb61fc88` sync; Dec 17 –
+> Dec 20, the `mac-7.4.1` / `iOS-7.4.1` release line). The bulk is a
+> "keep the selected article when the list mutates under it" arc plus
+> iOS navigation work and release plumbing. `RSParser`, `RSDatabase`,
+> `RSWeb`, `RSCore`, `SyncDatabase`, `Articles`, `FeedFinder`, and
+> `Themes/` were untouched (all eight bundled theme copies re-verified
+> against upstream at the tip; NewsFax and Promenade carry only their
+> recorded newsfoot appends). **Nothing ports; no release.**
+> *   **Skipped / already our shape: the keep-selected-article arc**
+>     (`d1d3ba21d` the Mac setting + Starred-feed change, `f061c8b4d`
+>     unstar-in-Starred, `a6298330e` + `89f9f899c` Clean Up,
+>     `90c4de2c6` mark-all-read, `b30314261` + `5fed4fa0d` the iOS
+>     settings halves, `44d630a34` the ArticleArray identity lookup):
+>     upstream timelines drop articles the moment they stop matching
+>     the visible filter, so unstarring in the Starred feed, marking
+>     read with hide-read on, or Clean Up could yank the article being
+>     read. The fixes add a `timelineKeepSelectedArticles` preference
+>     (default on), an `ArticleIdentityKey` row lookup replacing
+>     derived-equality `firstIndex(of:)`, and a
+>     `nextArticle(afterRemoved:in:)` selection-recovery helper with
+>     tests. Viaduct never had the bug: status changes flip rows in
+>     place with no refetch (`set_read_ids`, `act_toggle_star`), and
+>     `reload_current_timeline` re-inserts the still-showing article at
+>     its old position when the refetched list would drop it, then
+>     reselects by `article_id`. Every row lookup we have is
+>     identity-keyed or positional; no full-struct equality exists to
+>     fix. Ours is the unconditional behavior upstream just made a
+>     default-on preference.
+> *   **Skipped: `isFromSyncService` churn** (`f3c8eb127` re-add,
+>     `9eea00600` remove): a `StatusesDidChange` userInfo flag threaded
+>     through `Account.updateStatusesAsync` and every delegate (the
+>     Miniflux delegate's 10-line delta this window is purely that
+>     signature change). We have no NotificationCenter statuses
+>     notification (GTK handlers key off the status-write futures), and
+>     the net upstream effect is zero: introduced Dec 19, gone Dec 20.
+> *   **Skipped: iOS/Mac platform work** (`82581c28e` the iPad
+>     sidebar-width auto-mark-read bug, `52299f5e4` swipe-gesture
+>     conflict, `d9d42fa81` toolbar restore, `3d0ba11fd` nav-controller
+>     removal, `ed44ac567` nav-bar crash guard, `649b865ef` +
+>     `95accda27` the Spanish-localization removal, plus the
+>     version/appcast/status commits): UIKit/AppKit machinery, strings,
+>     and packaging. viaduct has no mark-read-on-scroll (roadmap
+>     candidate) and no localization.
+> *   **Roadmap addendum:** `c24454f2a` (mark scrolled-past articles
+>     read at the start of a new drag, so scrolling back does not
+>     cancel the auto-mark) and `82581c28e` recorded as data points on
+>     the existing timeline mark-read-on-scroll candidate; no new
+>     candidates.
+>
+> **Companion clones:** `.newsflash` and `.liferea` were not reviewed
+> (weekly-sync charter: NNW only).
+
 > **Note on Latest Upstream Sync (December 17, 2026):**
 > The `.netnewswire` reference folder has been fast-forwarded to
 > `7eb61fc88` (+193 commits over the prior `43964754d` sync; Nov 30 –
