@@ -38,7 +38,7 @@ The original "idle 100–300 MB, peak < 500 MB" targets were retired in v2.6.20 
 - [ ] **Accessibility name/role pass** (09-12 blitz residue): a11y labels across the sidebar, timeline rows, and dialogs.
 - [ ] **Mastodon share entry** (parked by decision): needs a `mastodon-instance` GSetting picker first; the v2.6.25 share surface is complete without it.
 - [ ] **Smart-feed rule editing** (parked by decision): AND-only v1; edit-existing stays deferred, delete-and-recreate is the accepted answer.
-- [ ] **Timeline mark-read-on-scroll + timeline-end next-unread feed** (Dec 17 window; NNW iOS `420427303`, Mac `2f9fdd08b`/`0187681bb`, with `f687139b1`'s revert showing mark-when-shown is the stable variant; next-feed: `7db35f3f1`, `98570340d`, `e2ce85cfc`, `fa5a116cf`, `f4f46282a`): neither platform half ports, but both behaviors are GTK-implementable. viaduct marks read on selection today; changing that is a product decision (Brandon's call).
+- [ ] **Timeline mark-read-on-scroll + timeline-end next-unread feed** (Dec 17 window; NNW iOS `420427303`, Mac `2f9fdd08b`/`0187681bb`, with `f687139b1`'s revert showing mark-when-shown is the stable variant and Dec 20's `c24454f2a` marking at drag start rather than scroll end so scrolling back cannot cancel it (`82581c28e` the iPad width bug it fixed); next-feed: `7db35f3f1`, `98570340d`, `e2ce85cfc`, `fa5a116cf`, `f4f46282a`): neither platform half ports, but both behaviors are GTK-implementable. viaduct marks read on selection today; changing that is a product decision (Brandon's call).
 - [ ] **Watch:** NewsFlash moved its sidebar/tag lists from `GtkListView` back to `GtkListBox` keeping the `TreeListModel` (#731), a mature peer finding ListView painful for a tree sidebar; revisit only if our sidebar ListView ever fights us. Lower-priority NewsFlash ideas: swipe-between-articles (#173), category-wide settings (#910), don't-restore-collapsed-sidebar (#918).
 
 ### Blocked on Brandon
@@ -94,5 +94,6 @@ The original "idle 100–300 MB, peak < 500 MB" targets were retired in v2.6.20 
 - 2026-11-23 `cea2aeccf`: Reddit wholesale skip + Tiqoe/Verdana byte-syncs + Atom CDATA title test (v4.4.4); the primary-media addenda join the merged candidate; in-article find recorded.
 - 2026-11-30 `43964754d`: nothing ports; the Miniflux arc recorded as a Deferred candidate (later shipped in v4.5.0).
 - 2026-12-17 `7eb61fc88` (+193, the mac-7.4 / iOS-7.4 line): four ports shipped in v4.5.0 (listed above); mark-read-on-scroll and the timeline-end next-unread feed recorded as inspiration candidates; the image-identity cluster rides the merged arc.
+- 2026-12-20 `b29077014` (+28, the mac-7.4.1 / iOS-7.4.1 line): nothing ports; upstream's keep-selected-when-filtering arc is already our unconditional shape, and mark-on-scroll timing data points join the existing candidate.
 
 **Post-release housekeeping (2026-11-23 – 11-24).** viaduct-core's unused ammonia declaration dropped (`4e60afb`); GitHub Release titles normalized to the patchnotes heading line (v4.4.3 + v4.4.4).
