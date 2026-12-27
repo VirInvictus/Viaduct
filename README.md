@@ -148,6 +148,10 @@ If you want a great RSS reader on **macOS or iOS**, please install [NetNewsWire]
 
 We also want to give a huge thanks to **[NewsFlash](https://gitlab.com/news-flash/news_flash_gtk)**, the only other RSS reader worth using on Linux. Reviewing their codebase against ours directly informed Viaduct's v2.0 architectural plan (see `roadmap.md` Phase 18; the written evaluation, `two-plans.md`, has since been removed and the adopted/deferred/rejected verdicts there are the surviving record). The modular widget decomposition (`SidebarView` / `TimelineView` / `ArticlePaneView`), the dedicated `ArticleRenderer` GObject, and the expanded reactive-property coverage are concepts NewsFlash demonstrates beautifully in pure GTK4 idiom, and we're adopting the parts that compose with our "port don't invent" constraint. Their broader actor-model approach and Blueprint-based UI we ultimately did not adopt (we stay anchored to NetNewsWire's structure for porting traceability); what their code showed was how far pure GTK4 idiom carries, and comparing it against ours is what surfaced the decomposition questions the v2.0 plan answered.
 
+## On the site
+
+The [Viaduct entry](https://virinvictus.github.io/codex/viaduct/) in the Vir Invictus software catalogue.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
