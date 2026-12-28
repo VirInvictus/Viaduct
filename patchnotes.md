@@ -1,5 +1,9 @@
 # viaduct: Patch Notes
 
+## v4.6.3: CI maintenance (2026-12-28)
+
+- Updated the pinned `Swatinem/rust-cache` GitHub Action to `770a4141` (#35). The upstream changes since the previous pin are development dependency and CI maintenance; the action runtime is unchanged. No application behavior or runtime dependency changes.
+
 ## v4.6.2: NASA embedded-document fix (2026-12-27)
 
 One port from the December 27 NetNewsWire window (NNW `2569b5a41`, #5640). Feeds that embed an entire HTML document partway through an article, the way NASA's do, lost everything before the embedded `<body>` tag: body extraction read that tag as the article wrapper and kept only the embedded document's content. A body tag preceded by real content now marks an embedded document instead, so the article keeps everything around it, with the stray wrapper markup stripped wherever it occurs (every doctype, head block, and html/body tag, loops handling multiple embedded documents). Pinned by a new `extract_body_fragment` test ported from upstream; 365 tests, up from 364.
