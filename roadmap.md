@@ -1,6 +1,6 @@
 # viaduct: Roadmap
 
-What's done, what's next, what's deferred. Sequenced for maximum performance, full NetNewsWire **local-account and Inoreader** feature parity, and a strictly defined 1.0 Wayland/Linux release. Updated as of v4.6.2.
+What's done, what's next, what's deferred. Sequenced for maximum performance, full NetNewsWire **local-account and Inoreader** feature parity, and a strictly defined 1.0 Wayland/Linux release. Updated as of v4.6.3.
 
 > Pruned 2026-11-30 to the plan shape (house convention: the roadmap is a plan, not an archive). Completed phases, audit records, and the fifteen upstream-sync windows collapsed to one-line shipped records at the bottom; every still-open item lives in **Open** with its upstream hashes. The per-window porting narrative (what moved upstream, what skipped, why) lives in `AGENTS.md` §2; the shipped detail lives in `patchnotes.md` and git history. New sync windows land their candidates directly in Open instead of opening dated sections.
 
