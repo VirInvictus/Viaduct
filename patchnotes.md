@@ -1,5 +1,9 @@
 # viaduct: Patch Notes
 
+## v4.6.2: NASA embedded-document fix (2026-12-27)
+
+One port from the December 27 NetNewsWire window (NNW `2569b5a41`, #5640). Feeds that embed an entire HTML document partway through an article, the way NASA's do, lost everything before the embedded `<body>` tag: body extraction read that tag as the article wrapper and kept only the embedded document's content. A body tag preceded by real content now marks an embedded document instead, so the article keeps everything around it, with the stray wrapper markup stripped wherever it occurs (every doctype, head block, and html/body tag, loops handling multiple embedded documents). Pinned by a new `extract_body_fragment` test ported from upstream; 365 tests, up from 364.
+
 ## v4.6.1: Review sweep follow-ups (2026-12-20)
 
 The six issues the v4.6.0 review sweep filed against itself, all six closed in one patch release: two Inoreader sync hardenings, two timeline generation guards, the OPML folder-only import fix, and the review's leftover hygiene batch. Small fixes throughout, tightened by a pre-merge review round of this branch; 364 tests, up from 362.

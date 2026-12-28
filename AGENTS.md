@@ -18,7 +18,7 @@ NetNewsWire is open-source, battle-tested, and has already solved every hard pro
 
 If you catch yourself thinking "I have a better idea": you don't. Go read the corresponding Swift file in `.netnewswire/` and port *that*. The app is local-first (local, Inoreader, and self-hosted Miniflux accounts; no other remote per §7.3), renders articles through exactly one locked-down `WebKitWebView` (§7.4), and holds to a strict memory budget. Targets GTK4 4.16+ on Wayland (Hyprland or GNOME). **libadwaita was dropped in v3.0.0** (Phase 20); the app is plain GTK4 + WebKitGTK with a viaduct-owned design layer.
 
-Current version: **v4.6.1**; the version-by-version prose in this file stops at the v2.0.0 milestone, so read `patchnotes.md` for the v3.x arc. Test-count baseline (2026-12-20, v4.6.1): **364 tests**, counted from the runner (`cargo test --workspace`), not by grepping attributes; here the grep count runs *behind* the runner (361 attributes vs 364 run). Historical per-release numbers were ad-hoc (v3.4.0's "142 total" undercounted; the roadmap's v3.0.0-era "162" was a point-in-time figure). v4.6.0 is the contributed review sweep: 46 commits across PRs #19/#20/#21 by @user236404 (one commit per fix), merged after three independent reviews, per-branch and combined local batteries, and a GUI smoke pass; the maintainer hardened the Inoreader id-cleanup's status sweep as a ride-along. The Inoreader sync engine is driven once per refresh cycle since v3.6.0 (`run_refresh_with_tally` calls `Account::sync_with_remote` after the feed refresh; local accounts no-op; there is no independent status-send timer yet, roadmap candidate 416). Tagged stable points: v1.6.0 (collects the v1.5.x stability arc: workspace split, Meson, NNW-parity audit, visual identity, theme-contrast picker, adaptive-layout fixes, working YouTube playback via iframe wrapper). The v1.7.x series filled in the obvious missing UI (Add Feed dialog, right-click context menus on sidebar + timeline). v1.8.0 added sync-on-open + periodic-refresh preferences. v1.9.x is the perf-instrumentation arc: `viaduct::perf` log target with structured timing on every sidebar click, cancel-stale-fetch generation counter, bulk folder-aggregation DB op, and the v1.9.1 caps on `strip_html_for_preview` (400 chars) and `scan_html_for_video` (8 KB) that cured the "Digital Antiquarian feels slow" report. **v1.10.0 landed the Phase 17 background daemon**: window-hide-on-close + `run-in-background` GSetting + portal request via `ashpd` + D-Bus re-summon + idle-memory drop on hide. Phase 17's only remaining bullet is the Flathub tag (blocked on user: onboarding credentials, not code). **v2.0.0 ships the Phase 18 architectural refinement**: the three-pane decomposition (`ArticlePaneView` / `TimelineView` / `SidebarView`: pre1/pre2/pre3) shrank `window.rs` from 2900 to 2043 lines (−30 %); pre4 promoted `article_renderer.rs` into a dedicated `ViaductArticleRenderer` GObject with a per-renderer `WebContext` so the `viaduct-img://` + `viaduct-font://` scheme handlers no longer leak onto `WebContext::default()` (and into the video-dialog WebView); pre5 moved unread-count aggregation into `TreeNode` (folder/group totals auto-derive from leaves via `notify::unread-count` cascade); pre6 polished the WebKit ↔ GTK CSS bridge with `currentColor`-driven scrollbars, a 150 ms article-to-article fade-in, and `--accent-color` propagation that picks up the libadwaita system accent for the Adwaita theme. See `roadmap.md` for the live phase plan, `patchnotes.md` for the shipped log, and `docs/debugging.md` for the perf-log workflow.
+Current version: **v4.6.2**; the version-by-version prose in this file stops at the v2.0.0 milestone, so read `patchnotes.md` for the v3.x arc. Test-count baseline (2026-12-27, v4.6.2): **365 tests**, counted from the runner (`cargo test --workspace`), not by grepping attributes; here the grep count runs *behind* the runner (362 attributes vs 365 run). Historical per-release numbers were ad-hoc (v3.4.0's "142 total" undercounted; the roadmap's v3.0.0-era "162" was a point-in-time figure). v4.6.0 is the contributed review sweep: 46 commits across PRs #19/#20/#21 by @user236404 (one commit per fix), merged after three independent reviews, per-branch and combined local batteries, and a GUI smoke pass; the maintainer hardened the Inoreader id-cleanup's status sweep as a ride-along. The Inoreader sync engine is driven once per refresh cycle since v3.6.0 (`run_refresh_with_tally` calls `Account::sync_with_remote` after the feed refresh; local accounts no-op; there is no independent status-send timer yet, roadmap candidate 416). Tagged stable points: v1.6.0 (collects the v1.5.x stability arc: workspace split, Meson, NNW-parity audit, visual identity, theme-contrast picker, adaptive-layout fixes, working YouTube playback via iframe wrapper). The v1.7.x series filled in the obvious missing UI (Add Feed dialog, right-click context menus on sidebar + timeline). v1.8.0 added sync-on-open + periodic-refresh preferences. v1.9.x is the perf-instrumentation arc: `viaduct::perf` log target with structured timing on every sidebar click, cancel-stale-fetch generation counter, bulk folder-aggregation DB op, and the v1.9.1 caps on `strip_html_for_preview` (400 chars) and `scan_html_for_video` (8 KB) that cured the "Digital Antiquarian feels slow" report. **v1.10.0 landed the Phase 17 background daemon**: window-hide-on-close + `run-in-background` GSetting + portal request via `ashpd` + D-Bus re-summon + idle-memory drop on hide. Phase 17's only remaining bullet is the Flathub tag (blocked on user: onboarding credentials, not code). **v2.0.0 ships the Phase 18 architectural refinement**: the three-pane decomposition (`ArticlePaneView` / `TimelineView` / `SidebarView`: pre1/pre2/pre3) shrank `window.rs` from 2900 to 2043 lines (−30 %); pre4 promoted `article_renderer.rs` into a dedicated `ViaductArticleRenderer` GObject with a per-renderer `WebContext` so the `viaduct-img://` + `viaduct-font://` scheme handlers no longer leak onto `WebContext::default()` (and into the video-dialog WebView); pre5 moved unread-count aggregation into `TreeNode` (folder/group totals auto-derive from leaves via `notify::unread-count` cascade); pre6 polished the WebKit ↔ GTK CSS bridge with `currentColor`-driven scrollbars, a 150 ms article-to-article fade-in, and `--accent-color` propagation that picks up the libadwaita system accent for the Adwaita theme. See `roadmap.md` for the live phase plan, `patchnotes.md` for the shipped log, and `docs/debugging.md` for the perf-log workflow.
 
 **License:** MIT. **Edition:** Rust 2024.
 
@@ -27,6 +27,75 @@ Current version: **v4.6.1**; the version-by-version prose in this file stops at 
 ## 2. Source of Truth: `.netnewswire/`
 
 A full clone of NetNewsWire lives at `.netnewswire/` in this repo. **It is already there: do not re-clone, re-download, or `git submodule add` it.** Treat it as read-only reference material.
+
+> **Note on Latest Upstream Sync (December 27, 2026):**
+> The `.netnewswire` reference folder has been fast-forwarded to
+> `27ea384cf` (+75 commits over the prior `b29077014` sync; Dec 20 –
+> Dec 27, the `mac-7.4.1` release plus the `mac-7.5b3`–`b5` beta
+> line). The overwhelming bulk is a custom Mac toolbar rework (~30
+> commits: `NSToolbar` replaced by a custom view, a customize-toolbar
+> window, icon/text/text-only modes, overflow menu) and a Mac
+> appearance arc (sidebar background choices, muted-accent and
+> selection-color settings, hairlines): AppKit, out of scope.
+> `RSParser`, `ArticlesDatabase` (the module), `RSDatabase`,
+> `SyncDatabase`, and `FeedFinder` were untouched. **One port shipped
+> in v4.6.2:**
+> *   **NASA embedded-document fix** (`2569b5a41`, #5640): feeds that
+>     embed an entire HTML document partway through an article lost
+>     everything before the embedded `<body>` tag, because
+>     `extract_body_fragment` read that tag as the article wrapper.
+>     Both halves ported into `article_renderer.rs`: `body_fragment`
+>     returns `None` when real content precedes the body tag (after
+>     wrapper removal the prefix must be all whitespace), and
+>     `removing_document_wrapper` loops, removing every doctype, head
+>     block, and html/body tag occurrence (an article can embed more
+>     than one document). Upstream's new test shape ported. The
+>     commit's NASA CSS (`nasa.gov` domain map, class selectors) is
+>     inert here (ammonia strips `class`; we never carried the per-feed
+>     additional CSS mechanism, `191febbc2` on record, and the new
+>     `feedSpecificCSSByFeedDomain` subdomain-map variant joins that
+>     record). Its `svg` CSS additions are inert (ammonia strips
+>     `<svg>`) and the `main.js` transform strip is dead under §7.4.
+> *   **Skipped: the generated-favicon arc** (`25e939440` letter tile,
+>     `1ccfb719c` typefaces, `f2f32e273` jewel tones): `ColorHash` is
+>     deleted upstream, its role absorbed into `FaviconGenerator`
+>     (letter + color + typeface hashed from the feed URL, AppKit/UIKit
+>     drawing). Viaduct already ships the feature in its own idiom
+>     (`avatar.rs` initials on a `color_for` hash), so our `color_for`
+>     port stays valid. Roadmap candidate: align on URL-keyed jewel
+>     tones, stabler than our name-hash (same-named feeds collide).
+> *   **Skipped: the default-theme restructure** (`8cf1d0564`,
+>     `e6f1991ee` Evergreen = the old default, `9732c13f9` migration,
+>     `ba812ad76` the new Default, `220972718` creator rename): the
+>     virtual in-tree default theme became two real `.nnwtheme`
+>     bundles. We bundle neither (our default is the in-house Adwaita
+>     theme); all 8 bundled copies byte-verified unchanged at the tip
+>     (NewsFax/Promenade carry only their recorded newsfoot appends;
+>     the Gray/Plum/Verdana Revival deltas this window are Info.plist
+>     metadata we do not bundle). Roadmap candidate: bundle the
+>     Evergreen/Default stylesheets as additional themes, the same
+>     drop-in as the existing eight.
+> *   **Skipped: hide-read settings rework** (`27ea384cf`): per-item
+>     hide-read choices became four scope settings (Today, Starred,
+>     folders, feeds) with a majority-vote migration. Our single global
+>     show-read toggle is our shape; per-scope filtering is a product
+>     decision, not a port.
+> *   **Skipped / inert:** the SVG icon-sizing pair (`aab014d0b`) and
+>     the `svg` max-width CSS (ammonia strips `<svg>` tags; the
+>     `nnw-icon` CSS keys on a main.js class, dead under §7.4); the
+>     core.css share-link selector additions (`twitter.com/intent/`,
+>     `//x.com/intent/`, `facebook.com/sharer`, `.social-icons`)
+>     extend a share-link hide block our pane never carried (the
+>     href-attribute selectors would survive ammonia, recorded as a
+>     candidate); the Mac timeline prefs pair (`3ec153ce3` medium
+>     default text size, `862a64568` always-above-title plus setting
+>     removal) is AppKit; version/appcast/status commits are packaging.
+> *   **Roadmap candidates (recorded in `roadmap.md`):** URL-keyed
+>     jewel-tone avatar colors; bundling the Evergreen/Default
+>     stylesheets; the share-link hide block.
+>
+> **Companion clones:** `.newsflash` and `.liferea` were not reviewed
+> (weekly-sync charter: NNW only).
 
 > **Note on Latest Upstream Sync (December 20, 2026):**
 > The `.netnewswire` reference folder has been fast-forwarded to
