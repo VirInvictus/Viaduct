@@ -934,9 +934,20 @@ pub fn extract_body_fragment(html: &str) -> String {
 }
 
 /// The content between a real `<body …>` tag and `</body>` (or the end
-/// of the string). `None` when there's no body tag.
+/// of the string). `None` when there's no body tag, or when content
+/// comes before it — NASA's feeds embed whole documents partway through
+/// an article, and the article is everything around them (NNW
+/// `2569b5a41`, #5640).
 fn body_fragment(html: &str) -> Option<&str> {
-    let (_, after_tag) = find_tag(html, "<body", 0)?;
+    let (body_open, after_tag) = find_tag(html, "<body", 0)?;
+    // Real content before the body tag means it opens an embedded
+    // document, not the article wrapper: keep the whole thing.
+    if !removing_document_wrapper(&html[..body_open])
+        .chars()
+        .all(char::is_whitespace)
+    {
+        return None;
+    }
     let content_start = find_tag_close(html, after_tag)?;
     let content_end = find_tag(html, "</body", content_start)
         .map(|(s, _)| s)
@@ -944,34 +955,31 @@ fn body_fragment(html: &str) -> Option<&str> {
     Some(&html[content_start..content_end])
 }
 
-/// A document with `<html>`/`<head>` but no `<body>` tag: remove the
-/// wrapper markup, keep the rest.
+/// Remove every doctype, head block, and html and body tag, keep the
+/// rest. Loops, because an article can embed more than one document,
+/// and the body tags are wrapper markup too (NNW `2569b5a41`).
 fn removing_document_wrapper(html: &str) -> String {
     let mut s = html.to_string();
 
-    if let Some((doctype_start, _)) = find_tag(&s, "<!doctype", 0)
+    while let Some((doctype_start, _)) = find_tag(&s, "<!doctype", 0)
         && let Some(close) = find_tag_close(&s, doctype_start)
     {
         s.replace_range(doctype_start..close, "");
     }
 
-    if let Some((head_open, head_open_end)) = find_tag(&s, "<head", 0)
+    while let Some((head_open, head_open_end)) = find_tag(&s, "<head", 0)
         && let Some((head_close, _)) = find_tag(&s, "</head", head_open_end)
         && let Some(close) = find_tag_close(&s, head_close)
     {
         s.replace_range(head_open..close, "");
     }
 
-    if let Some((html_open, _)) = find_tag(&s, "<html", 0)
-        && let Some(close) = find_tag_close(&s, html_open)
-    {
-        s.replace_range(html_open..close, "");
-    }
-
-    if let Some((html_close, _)) = find_tag(&s, "</html", 0)
-        && let Some(close) = find_tag_close(&s, html_close)
-    {
-        s.replace_range(html_close..close, "");
+    for tag in ["<html", "</html", "<body", "</body"] {
+        while let Some((tag_start, tag_end)) = find_tag(&s, tag, 0)
+            && let Some(close) = find_tag_close(&s, tag_end)
+        {
+            s.replace_range(tag_start..close, "");
+        }
     }
 
     s
@@ -2085,6 +2093,23 @@ mod tests {
     fn doctype_only_prefix_is_removed() {
         let html = "<!doctype html><p>content</p>";
         assert_eq!(extract_body_fragment(html), "<p>content</p>");
+    }
+
+    #[test]
+    fn embedded_document_keeps_surrounding_content() {
+        // NASA's feeds embed whole documents partway through an article;
+        // the body tag belongs to the embedded document, so the article
+        // is everything around it (NNW `2569b5a41`, #5640).
+        let html = concat!(
+            r#"<img src="hero.jpg"><p>Article text.</p>"#,
+            r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.0 Transitional//EN" "http://www.w3.org/TR/REC-html40/loose.dtd">"#,
+            r#"<html><body><h2>Details</h2></body></html>"#,
+            r#"<p>Related Terms</p>"#,
+        );
+        assert_eq!(
+            extract_body_fragment(html),
+            r#"<img src="hero.jpg"><p>Article text.</p><h2>Details</h2><p>Related Terms</p>"#
+        );
     }
 
     #[test]

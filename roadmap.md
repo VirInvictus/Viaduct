@@ -1,6 +1,6 @@
 # viaduct: Roadmap
 
-What's done, what's next, what's deferred. Sequenced for maximum performance, full NetNewsWire **local-account and Inoreader** feature parity, and a strictly defined 1.0 Wayland/Linux release. Updated as of v4.6.1.
+What's done, what's next, what's deferred. Sequenced for maximum performance, full NetNewsWire **local-account and Inoreader** feature parity, and a strictly defined 1.0 Wayland/Linux release. Updated as of v4.6.2.
 
 > Pruned 2026-11-30 to the plan shape (house convention: the roadmap is a plan, not an archive). Completed phases, audit records, and the fifteen upstream-sync windows collapsed to one-line shipped records at the bottom; every still-open item lives in **Open** with its upstream hashes. The per-window porting narrative (what moved upstream, what skipped, why) lives in `AGENTS.md` §2; the shipped detail lives in `patchnotes.md` and git history. New sync windows land their candidates directly in Open instead of opening dated sections.
 
@@ -25,6 +25,9 @@ The original "idle 100–300 MB, peak < 500 MB" targets were retired in v2.6.20 
 ### Deferred candidates (awaiting a call or a window)
 
 - [ ] **In-article find** (NNW `abb71358b`, `84e653a23`, `63edb5cbc`, `68d3f0ae4`, `ea3ee6d0a`): upstream's platform halves are WKWebView/UIFindInteraction plumbing, but WebKitGTK ships a find controller, so the feature itself is portable. Small, self-contained UI work; no upstream logic to port.
+- [ ] **URL-keyed jewel-tone avatar colors** (Dec 27 window; NNW `25e939440`, `1ccfb719c`, `f2f32e273`): upstream's generated favicons hash color and typeface from the feed URL with a jewel-tone palette (`ColorHash` deleted, its role absorbed into `FaviconGenerator`). Our `avatar.rs` hashes the display name via `color_for`, so same-named feeds collide in color; switching the hash source to the feed URL is the substantive half (palette alignment optional, a GTK drawing of our own).
+- [ ] **Bundle the Evergreen/Default theme stylesheets** (Dec 27 window; NNW `8cf1d0564`, `e6f1991ee`, `ba812ad76`): upstream's virtual default theme became two real `.nnwtheme` bundles (Evergreen is the classic default, Default the new one); their `stylesheet.css` files would drop in beside the existing eight the same way.
+- [ ] **Share-link hide block** (Dec 27 window; core.css aggregate to `27ea384cf`): our pane never carried core.css's social/share-link hiding (`a[href*="twitter.com/intent/"]`, `facebook.com/sharer`, `addtoany`, and kin; `.social-icons` is class-based and inert). The href-attribute selectors survive ammonia, so the block would work as pane override CSS.
 - [ ] **Independent status-send timer** (candidate 416; NNW's `ArticleStatusSyncTimer`, Jun 20 window): statuses currently ride the refresh cadence since v3.6.0; this timer decouples them and backs off when idle, so stars land server-side within minutes of the click.
 - [ ] **Persistent favicon failure caching + SVG filtering** (NNW `1af39fe86` lineage, Jun 20 window): transient-vs-permanent favicon failure classification with backoff, plus dropping SVG favicons unsuitable for a 24 px avatar. Our `favicon_discovery.rs` re-probes on every miss; cold-start win on dead-favicon hosts. Bring `feedURLSubstringsToIgnoreFeedIconURL` along if feed-declared icons ever land.
 - [ ] **HTMLMetadata SQLite cache** (Jun 20 window): persistent discovery-metadata cache (upstream: transient 5 h / permanent 11 days / success 149 h TTLs) to cut repeat home-page GETs on slow or metered networks.
@@ -95,5 +98,6 @@ The original "idle 100–300 MB, peak < 500 MB" targets were retired in v2.6.20 
 - 2026-11-30 `43964754d`: nothing ports; the Miniflux arc recorded as a Deferred candidate (later shipped in v4.5.0).
 - 2026-12-17 `7eb61fc88` (+193, the mac-7.4 / iOS-7.4 line): four ports shipped in v4.5.0 (listed above); mark-read-on-scroll and the timeline-end next-unread feed recorded as inspiration candidates; the image-identity cluster rides the merged arc.
 - 2026-12-20 `b29077014` (+28, the mac-7.4.1 / iOS-7.4.1 line): nothing ports; upstream's keep-selected-when-filtering arc is already our unconditional shape, and mark-on-scroll timing data points join the existing candidate.
+- 2026-12-27 `27ea384cf` (+75, the mac-7.4.1 / mac-7.5b line): one port, the NASA embedded-document fix (v4.6.2); the custom-toolbar and appearance arcs are AppKit; URL-keyed avatar colors, the Evergreen/Default bundles, and the share-link hide block recorded as candidates.
 
 **Post-release housekeeping (2026-11-23 – 11-24).** viaduct-core's unused ammonia declaration dropped (`4e60afb`); GitHub Release titles normalized to the patchnotes heading line (v4.4.3 + v4.4.4).
