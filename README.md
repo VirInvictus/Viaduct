@@ -12,11 +12,13 @@
 
 # viaduct
 
-**A Linux port of NetNewsWire (the macOS RSS reader by Brent Simmons) in Rust and GTK4.**
+**A native Linux RSS and Atom reader in Rust and GTK4, derived from NetNewsWire by Brent Simmons.**
+
+Manage local subscriptions or synchronize with Inoreader and self-hosted Miniflux, discover feeds, organize folders, search articles and read with customizable themes or local Reader View. OPML import and export, background refresh and keyboard navigation support a lasting reading workflow without tying your subscriptions to one application.
 
 Viaduct translates NetNewsWire's local-account architecture, parsing pipeline, and refresh engine to GTK4 on Wayland, faithfully enough that Brent's CSS themes drop in byte-for-byte. As of v3.0.0 it runs on plain GTK4 with its own flat design (no libadwaita), so it belongs equally on GNOME, Hyprland, or any Wayland desktop. The name is the metaphor: a viaduct carries something across a gap. This one carries NetNewsWire across to Linux.
 
-**A note on scope.** Viaduct is a solo project, built and tested for one person's real-world use. It supports local and Inoreader accounts because those are the ones I rely on, and it has been exercised against a live subscription list of around 150 feeds on Fedora 44 (ThinkPad T14 AMD Gen 6). Contributions are welcome, but I can only meaningfully test my own configuration. If you have an account with a sync service you'd like supported and are willing to help test it, see [Help test another sync service](#help-test-another-sync-service) below.
+**A note on scope.** Viaduct is a solo project, built and tested for one person's real-world use. It supports local, Inoreader and self-hosted Miniflux accounts, and it has been exercised against a live subscription list of around 150 feeds on Fedora 44 (ThinkPad T14 AMD Gen 6). Contributions are welcome, but I can only meaningfully test my own configuration. If you have an account with a sync service you'd like supported and are willing to help test it, see [Help test another sync service](#help-test-another-sync-service) below.
 
 ## Why this exists
 
@@ -27,7 +29,7 @@ Modern feed readers tend to be Electron / browser-engine apps with sprawling mem
 | Feature | Notes |
 |---|---|
 | **NetNewsWire-faithful parsing** | RSS 2.0, RDF, Atom, JSON Feed, RSS-in-JSON. Permissive `DateParser` ported from `RSDateParser`. CDATA, `xhtml`-typed Atom content, `<media:*>` namespace, MD5 synthetic IDs. |
-| **Local + Inoreader accounts** | Local OPML-on-disk account; Inoreader sync engine ported from NNW's ReaderAPI. Other remote sync engines deliberately out of scope. |
+| **Local + Inoreader + Miniflux accounts** | Local OPML-on-disk account; Inoreader and self-hosted Miniflux sync. Other remote sync engines are deliberately out of scope. |
 | **Smart Feeds** | Today / All Unread / Starred: virtual feeds via SQLite + FTS5 queries. |
 | **Single-writer DB worker** | Every SQLite write funnels through a dedicated tokio task. The GTK thread never blocks on I/O. |
 | **Locked-down WebKit pane** | One `WebKitWebView` for article rendering. JS / WebGL / WebRTC / DevTools / LocalStorage / IndexedDB all OFF. Strict CSP routes images through a custom `viaduct-img://` URI scheme so the WebView gets zero direct internet access. |
@@ -129,7 +131,7 @@ Without a pair, refresh shows a toast naming the missing registration instead of
 
 ## Help test another sync service
 
-Viaduct supports local and Inoreader accounts because those are the two I can exercise myself. Other services are a testing problem more than a design one: hosts that speak the same Reader API protocol Inoreader uses (FreshRSS, BazQux, The Old Reader) can likely ride the existing engine with a new variant and a willing tester, while services with bespoke APIs (Feedbin, NewsBlur, Feedly) need another engine ported from NetNewsWire. Either way, every service needs a real account to develop and test against, and some put their API access behind paid tiers I can't afford as a full-time student. If you have an account with a service you'd like to see supported and are willing to help test, simply add your request as an issue and we can go from there.
+Viaduct supports local accounts, Inoreader and self-hosted Miniflux. Other services are a testing problem more than a design one: hosts that speak the same Reader API protocol Inoreader uses (FreshRSS, BazQux, The Old Reader) can likely ride the existing engine with a new variant and a willing tester, while services with bespoke APIs (Feedbin, NewsBlur, Feedly) need another engine ported from NetNewsWire. Either way, every service needs a real account to develop and test against, and some put their API access behind paid tiers I can't afford as a full-time student. If you have an account with a service you'd like to see supported and are willing to help test, simply add your request as an issue and we can go from there.
 
 ## Architecture
 
